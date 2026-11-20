@@ -1,0 +1,8 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+  "python.analysis.extraPaths": [],
+  "jupyter.kernels.excludePythonEnvironments": [],
+  "python-envs.pythonProjects": [],
+  "git.ignoreLimitWarning": true,
+  "python.terminal.useEnvFile": true
+}

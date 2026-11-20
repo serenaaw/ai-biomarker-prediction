@@ -1,0 +1,20 @@
+# App
+streamlit
+opencv-python
+numpy
+Pillow
+fpdf2
+pandas
+plotly
+python-dotenv
+google-genai
+timm            # ViT-S/16 backbone (MODEL_BACKBONE=vit)
+
+# Notebook / ML (IDE type-checking + optional local runs)
+# CPU wheels (Windows): pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+tqdm
+openpyxl
+scikit-learn
+ipykernel

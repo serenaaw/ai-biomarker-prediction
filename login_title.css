@@ -1,0 +1,19 @@
+/* Login page header (title, subtitle, rule). Loaded by app.py on the login page only. */
+.hero{max-width:720px;margin:0 auto 26px;text-align:center}
+.hero h1{
+  font-family:'Sora','Poppins','Segoe UI',Arial,sans-serif!important;
+  font-weight:800!important;font-size:46px!important;line-height:1.12!important;letter-spacing:-.5px;
+  margin:0!important;padding:0!important;
+  color:#FFFFFF}   /* fallback only (no !important, no shadow): login_title_v2.css sets the gradient fill */
+.hero p{
+  font-family:'Sora','Poppins','Segoe UI',Arial,sans-serif;
+  font-weight:500;font-size:17px;letter-spacing:.3px;
+  margin:12px 0 0!important;
+  color:#FFFFFF}   /* fallback only: login_title_v2.css sets colour and case */
+.hero .rule{width:56px;height:4px;border-radius:4px;background:#FFFFFF;margin:16px auto 0;opacity:.85}
+/* Streamlit adds a link icon next to headings; not wanted here */
+.hero [data-testid="stHeaderActionElements"],.hero h1 a{display:none!important}
+@media (max-width:700px){
+  .hero h1{font-size:36px!important}
+  .hero p{font-size:15px}
+}

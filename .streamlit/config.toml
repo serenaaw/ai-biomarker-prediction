@@ -1,0 +1,18 @@
+[theme]
+# Pink clinical theme (custom CSS is in app.py inject_theme_css)
+base = "light"
+primaryColor = "#C2185B"
+backgroundColor = "#FFF0F5"
+secondaryBackgroundColor = "#FCE8F0"
+textColor = "#2B2233"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+borderColor = "#F3DCE6"
+showWidgetBorder = true
+baseRadius = "12px"
+
+[theme.sidebar]
+# Blush frosted sidebar (glass styling itself is in app.py inject_theme_css)
+backgroundColor = "#FCE8F0"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1E2A3A"
+borderColor = "#EBC6D6"

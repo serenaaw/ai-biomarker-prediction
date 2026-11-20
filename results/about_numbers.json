@@ -1,0 +1,589 @@
+{
+ "generated": "2026-11-17 00:00",
+ "split": "test",
+ "threshold": 0.5,
+ "dataset": {
+  "name": "BCNB",
+  "patients": 1058,
+  "train": 740,
+  "val": 159,
+  "test": 159,
+  "source": "results/split_ids.json"
+ },
+ "backbones": {
+  "ResNet-18": {
+   "metrics": {
+    "ER": {
+     "acc": 0.710691823899371,
+     "f1_pos": 0.8114754098360656,
+     "f1_macro": 0.594926894107222,
+     "auc": 0.6296622983870968,
+     "n_pred_pos": 116,
+     "n_true_pos": 128,
+     "_check_acc_from_counts": 0.710691823899371
+    },
+    "PR": {
+     "acc": 0.660377358490566,
+     "f1_pos": 0.7711864406779662,
+     "f1_macro": 0.5563249276560562,
+     "auc": 0.5420168067226891,
+     "n_pred_pos": 117,
+     "n_true_pos": 119,
+     "_check_acc_from_counts": 0.660377358490566
+    },
+    "HER2": {
+     "acc": 0.7232704402515723,
+     "f1_pos": 0.0,
+     "f1_macro": 0.4197080291970803,
+     "auc": 0.6225296442687747,
+     "n_pred_pos": 0,
+     "n_true_pos": 44,
+     "_check_acc_from_counts": 0.7232704402515723
+    },
+    "Subtype": {
+     "acc": 0.5220125786163522,
+     "f1_macro": 0.40124320124320123,
+     "auc": 0.7387444915847607
+    }
+   },
+   "source": "results/resnet18_test_results.json (as saved; no npz)",
+   "n": 159
+  },
+  "ResNet-50": {
+   "metrics": {
+    "ER": {
+     "acc": 0.710691823899371,
+     "f1_macro": 0.6158613445378152,
+     "f1_pos": 0.8067226890756303,
+     "auc": 0.7293346774193549,
+     "n_pred_pos": 110,
+     "n_true_pos": 128
+    },
+    "PR": {
+     "acc": 0.6918238993710691,
+     "f1_macro": 0.6228397153507286,
+     "f1_pos": 0.7841409691629956,
+     "auc": 0.6896008403361344,
+     "n_pred_pos": 108,
+     "n_true_pos": 119
+    },
+    "HER2": {
+     "acc": 0.7232704402515723,
+     "f1_macro": 0.4197080291970803,
+     "f1_pos": 0.0,
+     "auc": 0.6664031620553359,
+     "n_pred_pos": 0,
+     "n_true_pos": 44
+    },
+    "Subtype": {
+     "acc": 0.5031446540880503,
+     "f1_macro": 0.36606846816976124,
+     "auc": 0.75142092112328
+    }
+   },
+   "source": "results/resnet50_test_predictions.npz (recomputed)",
+   "n": 159,
+   "detail": {
+    "bootstrap": {
+     "resamples": 2000,
+     "seed": 0,
+     "interval": "95% percentile"
+    },
+    "tasks": {
+     "ER": {
+      "auc_ci": [
+       0.6156442053670746,
+       0.8302484575437502
+      ],
+      "acc_ci": [
+       0.6415094339622641,
+       0.779874213836478
+      ],
+      "majority_baseline_acc": 0.8050314465408805
+     },
+     "PR": {
+      "auc_ci": [
+       0.5860046925120288,
+       0.7862659735216371
+      ],
+      "acc_ci": [
+       0.6226415094339622,
+       0.7610062893081762
+      ],
+      "majority_baseline_acc": 0.7484276729559748
+     },
+     "HER2": {
+      "auc_ci": [
+       0.5739277599572307,
+       0.7559633159895656
+      ],
+      "acc_ci": [
+       0.6540880503144654,
+       0.7924528301886793
+      ],
+      "majority_baseline_acc": 0.7232704402515724
+     },
+     "Subtype": {
+      "auc_ci": [
+       0.6869499430689328,
+       0.8104395750414571
+      ],
+      "acc_ci": [
+       0.42138364779874216,
+       0.5849056603773585
+      ],
+      "majority_baseline_acc": 0.4088050314465409
+     }
+    },
+    "subtype_f1": {
+     "Luminal A": {
+      "f1": 0.8137931034482758,
+      "ci": [
+       0.7384563758389262,
+       0.8806100615802107
+      ]
+     },
+     "Luminal B": {
+      "f1": 0.36923076923076925,
+      "ci": [
+       0.21424772036474163,
+       0.5194805194805194
+      ]
+     },
+     "HER2(+)": {
+      "f1": 0.0,
+      "ci": [
+       0.0,
+       0.0
+      ]
+     },
+     "Triple Negative": {
+      "f1": 0.28125,
+      "ci": [
+       0.13333333333333333,
+       0.42105263157894735
+      ]
+     }
+    },
+    "subtype_confusion": {
+     "labels": [
+      "Luminal A",
+      "Luminal B",
+      "HER2(+)",
+      "Triple Negative"
+     ],
+     "rows_true_cols_pred": [
+      [
+       59,
+       6,
+       0,
+       0
+      ],
+      [
+       5,
+       12,
+       0,
+       17
+      ],
+      [
+       11,
+       11,
+       0,
+       22
+      ],
+      [
+       5,
+       2,
+       0,
+       9
+      ]
+     ]
+    }
+   }
+  },
+  "ViT-S/16": {
+   "metrics": {
+    "ER": {
+     "acc": 0.8238993710691824,
+     "f1_macro": 0.7124031007751939,
+     "f1_pos": 0.8914728682170543,
+     "auc": 0.8377016129032259,
+     "n_pred_pos": 130,
+     "n_true_pos": 128
+    },
+    "PR": {
+     "acc": 0.779874213836478,
+     "f1_macro": 0.7001131648434553,
+     "f1_pos": 0.8547717842323651,
+     "auc": 0.7593487394957983,
+     "n_pred_pos": 122,
+     "n_true_pos": 119
+    },
+    "HER2": {
+     "acc": 0.7169811320754716,
+     "f1_macro": 0.43825076548637826,
+     "f1_pos": 0.0425531914893617,
+     "auc": 0.6998023715415019,
+     "n_pred_pos": 3,
+     "n_true_pos": 44
+    },
+    "Subtype": {
+     "acc": 0.559748427672956,
+     "f1_macro": 0.45160742035742035,
+     "auc": 0.7888494906220187
+    }
+   },
+   "source": "results/vit_test_predictions.npz (recomputed)",
+   "n": 159,
+   "detail": {
+    "bootstrap": {
+     "resamples": 2000,
+     "seed": 0,
+     "interval": "95% percentile"
+    },
+    "tasks": {
+     "ER": {
+      "auc_ci": [
+       0.7617383260371067,
+       0.905212123131006
+      ],
+      "acc_ci": [
+       0.7610062893081762,
+       0.8806603773584898
+      ],
+      "majority_baseline_acc": 0.8050314465408805
+     },
+     "PR": {
+      "auc_ci": [
+       0.6688897789458524,
+       0.8404794953640371
+      ],
+      "acc_ci": [
+       0.7169811320754716,
+       0.8427672955974843
+      ],
+      "majority_baseline_acc": 0.7484276729559748
+     },
+     "HER2": {
+      "auc_ci": [
+       0.6086513331082745,
+       0.7864199888168335
+      ],
+      "acc_ci": [
+       0.6477987421383647,
+       0.7861635220125787
+      ],
+      "majority_baseline_acc": 0.7232704402515724
+     },
+     "Subtype": {
+      "auc_ci": [
+       0.7356962833825466,
+       0.8356681240434393
+      ],
+      "acc_ci": [
+       0.48411949685534594,
+       0.6352201257861635
+      ],
+      "majority_baseline_acc": 0.4088050314465409
+     }
+    },
+    "subtype_f1": {
+     "Luminal A": {
+      "f1": 0.8055555555555556,
+      "ci": [
+       0.7286821705426356,
+       0.8727400768245838
+      ]
+     },
+     "Luminal B": {
+      "f1": 0.475,
+      "ci": [
+       0.3333333333333333,
+       0.6075949367088608
+      ]
+     },
+     "HER2(+)": {
+      "f1": 0.21818181818181817,
+      "ci": [
+       0.07272727272727272,
+       0.3571695095948826
+      ]
+     },
+     "Triple Negative": {
+      "f1": 0.3076923076923077,
+      "ci": [
+       0.10810810810810811,
+       0.4848894348894347
+      ]
+     }
+    },
+    "subtype_confusion": {
+     "labels": [
+      "Luminal A",
+      "Luminal B",
+      "HER2(+)",
+      "Triple Negative"
+     ],
+     "rows_true_cols_pred": [
+      [
+       58,
+       5,
+       1,
+       1
+      ],
+      [
+       8,
+       19,
+       2,
+       5
+      ],
+      [
+       9,
+       18,
+       6,
+       11
+      ],
+      [
+       4,
+       4,
+       2,
+       6
+      ]
+     ]
+    }
+   }
+  }
+ },
+ "missing_files": [
+  "resnet18_test_predictions.npz",
+  "resnet50_test_results.json (cross-check not possible)"
+ ],
+ "checks": [
+  {
+   "backbone": "ResNet-18",
+   "task": "ER",
+   "metric": "acc",
+   "script": 0.710691823899371,
+   "saved": 0.710691823899371,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "ER",
+   "metric": "f1_pos",
+   "script": 0.8114754098360656,
+   "saved": 0.8114754098360656,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "ER",
+   "metric": "auc",
+   "script": 0.6296622983870968,
+   "saved": 0.6296622983870968,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "PR",
+   "metric": "acc",
+   "script": 0.660377358490566,
+   "saved": 0.660377358490566,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "PR",
+   "metric": "f1_pos",
+   "script": 0.7711864406779662,
+   "saved": 0.7711864406779662,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "PR",
+   "metric": "auc",
+   "script": 0.5420168067226891,
+   "saved": 0.5420168067226891,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "HER2",
+   "metric": "acc",
+   "script": 0.7232704402515723,
+   "saved": 0.7232704402515723,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "HER2",
+   "metric": "f1_pos",
+   "script": 0.0,
+   "saved": 0.0,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "HER2",
+   "metric": "auc",
+   "script": 0.6225296442687747,
+   "saved": 0.6225296442687747,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "Subtype",
+   "metric": "acc",
+   "script": 0.5220125786163522,
+   "saved": 0.5220125786163522,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "Subtype",
+   "metric": "f1_macro",
+   "script": 0.40124320124320123,
+   "saved": 0.40124320124320123,
+   "match": true
+  },
+  {
+   "backbone": "ResNet-18",
+   "task": "Subtype",
+   "metric": "auc",
+   "script": 0.7387444915847607,
+   "saved": 0.7387444915847607,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "ER",
+   "metric": "acc",
+   "script": 0.8238993710691824,
+   "saved": 0.8238993710691824,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "ER",
+   "metric": "f1_pos",
+   "script": 0.8914728682170543,
+   "saved": 0.8914728682170543,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "ER",
+   "metric": "auc",
+   "script": 0.8377016129032259,
+   "saved": 0.8377016129032259,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "PR",
+   "metric": "acc",
+   "script": 0.779874213836478,
+   "saved": 0.779874213836478,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "PR",
+   "metric": "f1_pos",
+   "script": 0.8547717842323651,
+   "saved": 0.8547717842323651,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "PR",
+   "metric": "auc",
+   "script": 0.7593487394957983,
+   "saved": 0.7593487394957983,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "HER2",
+   "metric": "acc",
+   "script": 0.7169811320754716,
+   "saved": 0.7169811320754716,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "HER2",
+   "metric": "f1_pos",
+   "script": 0.0425531914893617,
+   "saved": 0.0425531914893617,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "HER2",
+   "metric": "auc",
+   "script": 0.6998023715415019,
+   "saved": 0.6998023715415019,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "Subtype",
+   "metric": "acc",
+   "script": 0.559748427672956,
+   "saved": 0.559748427672956,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "Subtype",
+   "metric": "f1_macro",
+   "script": 0.45160742035742035,
+   "saved": 0.45160742035742035,
+   "match": true
+  },
+  {
+   "backbone": "ViT-S/16",
+   "task": "Subtype",
+   "metric": "auc",
+   "script": 0.7888494906220187,
+   "saved": 0.7888494906220187,
+   "match": true
+  }
+ ],
+ "class_balance_test": {
+  "ER positive": 80.5,
+  "PR positive": 74.8,
+  "HER2 positive": 27.7,
+  "Luminal A": 40.9,
+  "Luminal B": 21.4,
+  "HER2(+)": 27.7,
+  "Triple Negative": 10.1
+ },
+ "params": {
+  "ResNet-18": 11176512,
+  "ResNet-50": 23508032,
+  "ViT-S/16": 21665664
+ },
+ "deletion": {
+  "gradcam_drop": 0.0582,
+  "random_drop": 0.02,
+  "gradcam_wins": 28,
+  "patients": 30,
+  "source": "04_gradcam_vit.ipynb (saved output of the deletion-test cell)"
+ },
+ "shap_check": {
+  "result": "PASS",
+  "max_diff_pp": "2.980e-06",
+  "values": "200",
+  "cases": "10",
+  "tasks": "4",
+  "inputs": "5",
+  "library": "shap 0.54.1",
+  "nsamples": "64",
+  "threshold_pp": "0.001",
+  "date": "2026-11-16",
+  "source": "qa/shap_library_check.txt"
+ }
+}

@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv\\\\Scripts\\\\python.exe -c \"import streamlit; print\\(streamlit.__version__\\)\")",
+      "PowerShell(python --version)",
+      "PowerShell(pip show streamlit 2>&1)"
+    ]
+  }
+}

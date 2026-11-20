@@ -1,0 +1,37 @@
+.env
+
+# Databases (contain patient data and account hashes)
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+hospital_backup_*.db
+
+# Patient data: slides, patches, exports, generated reports and screenshots
+*.svs
+*.ndpi
+*.tif
+*.tiff
+*.zip
+ummc_cases_*.csv
+ummc_users_*.csv
+test_outputs/
+testing/
+fyp_model/data/
+
+# Saved per-patient test predictions (keep the code and the summary json)
+results/*.npz
+
+# Model checkpoints (large binaries)
+*.pth
+
+# Local backups and old app copies
+backups/
+app_backup_*.py
+
+# Stray logs
+streamlit_*.txt
+
+# Local caches
+__pycache__/
+.venv/
