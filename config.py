@@ -1,0 +1,149 @@
+import os, json, logging
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+# FIX 1: Must match 02_train_unfreeze_4_1.ipynb exactly — 5 clinical features only
+# (old app.py had 7 features including HER2_expression and luminal_b_signal — those
+#  were from a leaked-label model and caused a shape mismatch on model load)
+CLINICAL_FEATURES     = ["age", "tumour_size", "hist_grade", "lymph_nodes", "ki67_numeric"]
+NUM_CLINICAL_FEATURES = 5
+CLINICAL_EMBED_DIM    = 64
+SUBTYPE_LABELS        = {0: "Luminal A", 1: "Luminal B", 2: "HER2(+)", 3: "Triple Negative"}
+SUBTYPE_COLOURS       = {"Luminal A": "#60A5FA", "Luminal B": "#A78BFA",
+                         "HER2(+)": "#FBBF24", "Triple Negative": "#F472B6"}   # UI only (fills)
+SUBTYPE_TEXT          = {"Luminal A": "#1D4ED8", "Luminal B": "#6D28D9",
+                         "HER2(+)": "#92400E", "Triple Negative": "#BE185D"}   # text on white
+DB_PATH               = "hospital.db"
+# Logo shown in the app UI (transparent background); the PDF keeps UM_Logo.png
+UI_LOGO               = "logo_transparent.png" if os.path.exists("logo_transparent.png") else "UM_Logo.png"
+VIT_CKPT_PATH         = os.getenv("VIT_CKPT_PATH", "best_mil_vit_model.pth")
+
+# The deployed model: ViT-S/16 attention-MIL (the only backbone the app loads)
+BACKBONE_NAME         = "ViT-S/16 attention-MIL"
+GRADCAM_LAYER         = "the last ViT block (norm1)"
+
+# Training patches were 256x256 tiles (filenames {pid}_{n}_{x}_{y}, coords step 256)
+# resized to 224 by patch_transforms — extract the same way at inference.
+PATCH_SIZE            = 256
+# Training bag size of the ViT model (max 40); also bounds CPU time/memory
+MAX_PATCHES           = 40
+# Tissue test per tile: keep it if >= TILE_TISSUE_FRAC of its pixels have HSV saturation
+# > TILE_SAT_THRESHOLD (drops pale/empty glass that the white test misses). If fewer than
+# TILE_MIN_TILES pass, the fraction is relaxed and the case is flagged as low tissue content.
+TILE_SAT_THRESHOLD    = 30
+TILE_TISSUE_FRAC      = 0.5
+TILE_TISSUE_FRAC_RELAXED = 0.3
+TILE_MIN_TILES        = 20
+TILE_REFUSE_BELOW     = 5     # fewer tissue tiles than this: no prediction at all
+LOW_TISSUE_WARNING    = "Low tissue content - results may be unreliable."
+TOO_LITTLE_TISSUE_MSG = "Too little tissue found in this image to give a reliable result."
+NO_TISSUE_MSG         = "No tissue detected — every tile is mostly background."
+# Subtype is flagged as indeterminate if the top probability is below this (%)...
+SUBTYPE_TIE_MAX_PROB  = 40
+# ...or the top two probabilities are within this many percentage points
+SUBTYPE_TIE_MIN_GAP   = 10
+ATTN_SHARE_TOP_K      = 5     # "Top-5 patches carry X% of total attention"
+GRADCAM_TOP_K         = 6     # Grad-CAM is computed on the top-k attention patches
+DISPLAY_MAX_W         = 2000
+MAX_DECODE_PIXELS     = 1.5e9 # ~4.5 GB RGB; bigger JPEGs are decoded at reduced scale
+MARKER_INDETERMINATE_BAND = 10   # ER/PR/HER2 probability within 50 +/- this is indeterminate
+
+# Test-set performance and every other number on the About page / PDF reliability line come from
+# results/about_numbers.json, written by results/make_about_numbers.py from saved predictions
+# (TEST split only). No performance number is typed into this file.
+ABOUT_NUMBERS_PATH    = os.path.join("results", "about_numbers.json")
+ABOUT_ACTIVE_BACKBONE = "ViT-S/16"   # deployed model's key in about_numbers.json
+ABOUT_TASKS           = ["ER", "PR", "HER2", "Subtype"]
+
+def load_about_numbers():
+    """Contents of results/about_numbers.json, or None if it is missing or unreadable."""
+    try:
+        with open(ABOUT_NUMBERS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+ABOUT_NUMBERS = load_about_numbers()
+
+def active_metrics():
+    """{task: {acc, f1_macro, auc, ...}} for the deployed backbone, or None if unavailable."""
+    try:
+        return ABOUT_NUMBERS["backbones"][ABOUT_ACTIVE_BACKBONE]["metrics"]
+    except (TypeError, KeyError):
+        return None
+
+def _active_performance():
+    m = active_metrics()
+    if not m:
+        return None
+    return {"ER AUC": m["ER"]["auc"], "PR AUC": m["PR"]["auc"], "HER2 AUC": m["HER2"]["auc"],
+            "subtype accuracy": round(100 * m["Subtype"]["acc"], 1), "subtype AUC": m["Subtype"]["auc"]}
+
+ACTIVE_PERFORMANCE = _active_performance()   # None if results/about_numbers.json is missing
+
+def her2_caution():
+    """HER2 wording shared by the app and both PDFs; the AUC comes from about_numbers.json."""
+    p = ACTIVE_PERFORMANCE
+    if not p:
+        return "HER2 is the weakest task; treat its prediction as low confidence."
+    if p["HER2 AUC"] <= min(p["ER AUC"], p["PR AUC"]):
+        return f"HER2 is the weakest task (AUC about {p['HER2 AUC']:.2f}); treat its prediction as low confidence."
+    return f"HER2 AUC is about {p['HER2 AUC']:.2f}; treat its prediction as low confidence."
+
+SUBTYPE_NOT_IMAGE_ONLY = ("Subtype labels are derived from ER, PR, HER2 and Ki-67, and Ki-67 is also a model "
+                          "input, so subtype performance is not image-only.")
+
+# Fixed subtype reference text (written here, never by Gemini). Shown in the detailed PDF and on screen.
+SUBTYPE_REFERENCE = {
+    "Luminal A": {
+        "definition":       "ER+ and/or PR+, HER2-, Ki-67 <= 20% (definition used in this study).",
+        "general features": "Lower proliferation; the most common group in this dataset.",
+    },
+    "Luminal B": {
+        "definition":       "ER+ and/or PR+, HER2-, Ki-67 > 20% (definition used in this study).",
+        "general features": "Higher proliferation than Luminal A.",
+    },
+    "HER2(+)": {
+        "definition":       "HER2-positive, regardless of ER/PR status.",
+        "general features": "Defined by HER2 overexpression or gene amplification.",
+    },
+    "Triple Negative": {
+        "definition":       "ER-, PR- and HER2-.",
+        "general features": "Lacks all three receptors; often high grade with high Ki-67.",
+    },
+}
+SUBTYPE_CONFIRM_LINE = "Confirmation requires ER, PR and HER2 by IHC (ISH if HER2 is 2+)."
+
+# Input contributions (exact Shapley values over the 5 clinical inputs; image evidence held fixed)
+CLINICAL_DISPLAY = {"age": "Age", "tumour_size": "Tumour size", "hist_grade": "Histological grade",
+                    "lymph_nodes": "Lymph nodes", "ki67_numeric": "Ki-67"}
+CONTRIB_TASKS    = ("subtype", "ER", "PR", "HER2")
+# Number of clinical inputs in words, read from the config (never typed into text)
+N_CLIN_WORD = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}.get(
+    len(CLINICAL_FEATURES), str(len(CLINICAL_FEATURES)))
+CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical features (age, tumour size, grade, lymph "
+                    "nodes, Ki-67), given the patient's own image, which is held fixed. Each value is the "
+                    f"change in predicted-class probability compared with all {N_CLIN_WORD} at the training average. "
+                    "Shows reliance, not causation.")
+
+# Bump when the summary prompt changes: cached summaries from older versions are regenerated
+SUMMARY_PROMPT_VERSION = 8   # v3 contributions; v4 coverage/Ki-67/no-restating; v5 staging ban; v6 two-sentence
+                             # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
+                             # v8 Gemini also sees the top 3 attention patches and adds a patch description
+                             # and a general management context (word filter removed)
+LLM_MODEL             = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+# Comma-separated backups tried in order if the main model is overloaded/unavailable
+FALLBACK_LLM_MODELS   = [m.strip() for m in os.getenv(
+    "GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite,gemini-flash-lite-latest").split(",") if m.strip()]
+GEMINI_TIMEOUT_MS     = 40_000        # per call
+GEMINI_RETRY_WAITS    = (2, 5, 10)    # seconds between retries of the same model
+GEMINI_RETRYABLE      = {429, 503}    # rate limit / overloaded; 400/403/404 are not retried
+# If Gemini is unavailable or its text breaks a rule, template_interpretation() writes the same
+# five-line Interpretation from the same facts; this label marks it as such.
+TEMPLATE_SOURCE       = "template (AI summary unavailable)"
+
+log = logging.getLogger("ummc.gemini")
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)

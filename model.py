@@ -1,0 +1,164 @@
+import streamlit as st
+import os, json, logging
+import torch
+import torch.nn as nn
+import importlib.util, threading
+from config import CLINICAL_EMBED_DIM, CLINICAL_FEATURES, NUM_CLINICAL_FEATURES, VIT_CKPT_PATH
+
+# ── Model Architecture ─────────────────────────────────────────────────────────
+# ViT config (must match training) — from 04_gradcam_vit.ipynb
+VIT_MODEL_NAME = 'vit_small_patch16_224.augreg_in21k_ft_in1k'; VIT_DIM = 384
+
+VIT_MEAN, VIT_STD = (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)   # timm pretrained_cfg for this model
+VIT_GRID = 14   # 224 / 16
+
+class ViTAttentionMIL(nn.Module):
+    """ViT-S/16 + attention-MIL + clinical fusion + 4 task heads (same design as the ResNet-18/50 models compared on the About page).
+    Copied from 04_gradcam_vit.ipynb; embed_patches/predict_from_features split forward() for the app."""
+    def __init__(self, num_classes_er=2, num_classes_pr=2, num_classes_her2=2,
+                 num_classes_subtype=4, sub_batch_size=8, pretrained=True):
+        super().__init__()
+        import timm   # imported here, not at start-up
+        # 1. ViT feature extractor: num_classes=0 -> returns the pooled CLS embedding (384-d)
+        self.feature_extractor = timm.create_model(VIT_MODEL_NAME, pretrained=pretrained, num_classes=0)
+        # 2. Attention aggregator
+        self.attention = nn.Sequential(nn.Linear(VIT_DIM, 128), nn.Tanh(), nn.Linear(128, 1))
+        # 3. Clinical encoder
+        self.clinical_encoder = nn.Sequential(
+            nn.Linear(NUM_CLINICAL_FEATURES, 64), nn.ReLU(), nn.Dropout(0.2),
+            nn.Linear(64, 64), nn.ReLU(), nn.Dropout(0.2),
+            nn.Linear(64, CLINICAL_EMBED_DIM), nn.ReLU())
+        # 4. Fusion
+        fused_dim = VIT_DIM + CLINICAL_EMBED_DIM   # 448
+        self.fusion = nn.Sequential(nn.Linear(fused_dim, 256), nn.ReLU(), nn.Dropout(0.3))
+        # 5. Heads
+        self.er_head      = nn.Linear(256, num_classes_er)
+        self.pr_head      = nn.Linear(256, num_classes_pr)
+        self.her2_head    = nn.Linear(256, num_classes_her2)
+        self.subtype_head = nn.Linear(256, num_classes_subtype)
+        self.sub_batch_size = sub_batch_size   # LayerNorm (no BatchNorm) -> sub-batch size does not change results
+
+    def forward(self, x, clinical):
+        # (1,N,3,224,224) or (N,3,224,224) -> (N,3,224,224). reshape keeps the patch dimension
+        # when N == 1 (squeeze(0) dropped it and broke 1-patch bags).
+        x = x.reshape(-1, *x.shape[-3:])
+        feats = torch.cat([self.feature_extractor(x[i:i+self.sub_batch_size])
+                           for i in range(0, x.size(0), self.sub_batch_size)], dim=0)   # (N, 384)
+        attn = torch.softmax(self.attention(feats).T, dim=1)          # (1, N)
+        patient_embedding = torch.mm(attn, feats)                      # (1, 384)
+        if clinical.dim() == 1:
+            clinical = clinical.unsqueeze(0)
+        clin = self.clinical_encoder(clinical)                         # (1, 64)
+        fused = self.fusion(torch.cat([patient_embedding, clin], dim=1))   # (1, 448) -> (1, 256)
+        outputs = {'ER': self.er_head(fused), 'PR': self.pr_head(fused),
+                   'HER2': self.her2_head(fused), 'subtype': self.subtype_head(fused)}
+        return outputs, attn
+
+    def embed_patches(self, x):
+        """(N,3,224,224) -> (N,384): the feature half of forward()."""
+        return torch.cat([self.feature_extractor(x[i:i+self.sub_batch_size])
+                          for i in range(0, x.size(0), self.sub_batch_size)], dim=0)
+
+    def predict_from_features(self, feats, clinical):
+        """The pooling/fusion/heads half of forward()."""
+        attn = torch.softmax(self.attention(feats).T, dim=1)
+        patient_embedding = torch.mm(attn, feats)
+        if clinical.dim() == 1:
+            clinical = clinical.unsqueeze(0)
+        clin = self.clinical_encoder(clinical)
+        fused = self.fusion(torch.cat([patient_embedding, clin], dim=1))
+        return {'ER': self.er_head(fused), 'PR': self.pr_head(fused),
+                'HER2': self.her2_head(fused), 'subtype': self.subtype_head(fused)}, attn
+
+# ── Load resources once ────────────────────────────────────────────────────────
+@st.cache_resource
+def load_model():
+    """Returns (model, error_message). Never falls back to a fake model."""
+    path = VIT_CKPT_PATH
+    if not os.path.exists(path):
+        return None, f"Checkpoint '{path}' not found."
+    try:
+        if importlib.util.find_spec("timm") is None:
+            return None, "The ViT backbone needs the 'timm' package (pip install timm)."
+        model = ViTAttentionMIL(sub_batch_size=8, pretrained=False)
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        state = state.get("model_state_dict", state.get("state_dict", state))
+        model.load_state_dict(state, strict=True)
+        model.eval()
+        model.requires_grad_(False)   # Grad-CAM only needs activation gradients
+        return model, None
+    except Exception as e:
+        # Full detail to the log; a short reason to the user
+        logging.getLogger("ummc.startup").error("Model load failed (%s): %s: %s", path, type(e).__name__, e)
+        return None, f"Checkpoint '{path}' could not be loaded (damaged or does not match this model)."
+
+# The warm-up pass must never run at the same time as a real analysis (Grad-CAM puts hooks on the
+# shared model). An analysis sets _ANALYSIS_STARTED and waits for _WARM_UP_LOCK; the warm-up is skipped
+# if an analysis has already started.
+_WARM_UP_LOCK = threading.Lock()
+_ANALYSIS_STARTED = threading.Event()
+
+def _warm_up_model(model):
+    """One dummy forward pass (zeros, output discarded) so the first real analysis does not pay the
+    one-off PyTorch start-up cost. Changes no weights or results; never raises."""
+    with _WARM_UP_LOCK:
+        if _ANALYSIS_STARTED.is_set():
+            return
+        try:
+            with torch.inference_mode():
+                feats = model.embed_patches(torch.zeros(8, 3, 224, 224))
+                model.predict_from_features(feats, torch.zeros(1, NUM_CLINICAL_FEATURES))
+        except Exception as e:
+            logging.getLogger("ummc.startup").warning("Model warm-up skipped: %s: %s", type(e).__name__, e)
+
+def _preload_and_warm():
+    """Preload thread: load the model (cached), one warm-up pass, then import the page libraries.
+    Errors only go to the log."""
+    try:
+        model, _ = load_model()
+        if model is not None:
+            _warm_up_model(model)
+    except Exception as e:
+        logging.getLogger("ummc.startup").warning("Model preload failed: %s: %s", type(e).__name__, e)
+    try:   # import the page libraries now, so the first Home / About / analysis does not wait for them
+        import pandas, cv2, plotly.express, plotly.graph_objects, altair   # noqa: F401
+    except Exception as e:
+        logging.getLogger("ummc.startup").warning("Library preload failed: %s: %s", type(e).__name__, e)
+
+def wait_for_warm_up():
+    """Called just before an analysis: stops a warm-up from starting, waits for one already running."""
+    _ANALYSIS_STARTED.set()
+    with _WARM_UP_LOCK:
+        pass
+
+@st.cache_resource
+def start_model_preload():
+    """Starts loading (and warming up) the active model in a background thread, once per server,
+    while the login page is shown. load_model is cached and thread-safe, so the portal's own load_model() call
+    simply waits for (or reuses) this result; nothing is loaded twice."""
+    t = threading.Thread(target=_preload_and_warm, name="model-preload", daemon=True)
+    t.start()
+    return t
+
+CLINICAL_STATS_PATH = "train_clinical_stats.json"
+
+@st.cache_resource
+def load_clinical_stats():
+    """Training-set means/SDs. Raises if the file is missing or invalid (failures are not cached,
+    so restoring the file works without a restart)."""
+    with open(CLINICAL_STATS_PATH) as f:
+        stats = json.load(f)
+    missing = [k for k in CLINICAL_FEATURES if k not in stats]
+    if missing:
+        raise ValueError(f"missing entries {missing}")
+    return stats
+
+def clinical_stats_or_error():
+    """(stats, None) or (None, short user-facing reason). Never raises."""
+    try:
+        return load_clinical_stats(), None
+    except FileNotFoundError:
+        return None, f"'{CLINICAL_STATS_PATH}' not found."
+    except Exception as e:
+        logging.getLogger("ummc.startup").warning("Clinical stats could not be loaded: %s: %s", type(e).__name__, e)
+        return None, f"'{CLINICAL_STATS_PATH}' could not be read."

@@ -1,0 +1,512 @@
+import os, io, re, time
+import numpy as np
+from PIL import Image
+from config import (
+    active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
+    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
+    SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
+)
+from preprocessing import receptor_surrogate_subtype
+
+# ── LLM Summary ───────────────────────────────────────────────────────────────
+def validation_note():
+    """One-line statement of test-set performance (from results/about_numbers.json)."""
+    p = ACTIVE_PERFORMANCE
+    if not p:
+        return "Test-set performance: not available (results/about_numbers.json missing)."
+    return (f"Test-set performance ({BACKBONE_NAME}): ER AUC {p['ER AUC']:.2f}, PR AUC {p['PR AUC']:.2f}, "
+            f"HER2 AUC {p['HER2 AUC']:.2f}, subtype accuracy {p['subtype accuracy']:g}% (AUC {p['subtype AUC']:.2f}).")
+
+def subtype_tie_flag(subtype_probs):
+    """Flag text if the subtype probabilities are too low or too close to call, else None."""
+    if not subtype_probs:
+        return None
+    top, second = sorted(subtype_probs.values(), reverse=True)[:2]
+    if top < SUBTYPE_TIE_MAX_PROB or top - second < SUBTYPE_TIE_MIN_GAP:
+        return (f"Subtype probabilities are nearly tied (top: {top:g}%, second: {second:g}%); "
+                "the predicted subtype is indeterminate.")
+    return None
+
+def attention_share_note(attn_vals, k=ATTN_SHARE_TOP_K):
+    """'Top-k patches carry X% of total attention (N patches in bag).'"""
+    a = np.sort(np.asarray(attn_vals, dtype=np.float64))[::-1]
+    share = 100 * a[:k].sum() / a.sum() if a.sum() > 0 else 0.0
+    return f"Top-{min(k, len(a))} patches carry {share:.1f}% of total attention ({len(a)} patches in bag)."
+
+def clinical_consistency_flags(subtype, surrogate, ki67, hist_grade, er_c=None, pr_c=None,
+                               subtype_probs=None):
+    """Combinations of model outputs and clinical inputs that a clinician should double-check."""
+    flags = []
+    tie = subtype_tie_flag(subtype_probs)
+    if tie:
+        flags.append(tie)
+    if surrogate and surrogate != subtype:
+        flags.append(f"The predicted subtype ({subtype}) disagrees with the subtype implied by the "
+                     f"predicted receptor profile ({surrogate}).")
+    if ki67 is not None and hist_grade:
+        if hist_grade == 3 and ki67 < 14:
+            flags.append(f"Grade 3 tumour with low Ki-67 ({ki67:g}%) is an unusual combination; "
+                         "verify the Ki-67 count/sampling and the histological grade.")
+        elif hist_grade == 1 and ki67 > 30:
+            flags.append(f"Grade 1 tumour with high Ki-67 ({ki67:g}%) is an unusual combination; "
+                         "verify the Ki-67 count/sampling and the histological grade.")
+    if subtype == "Luminal A" and (hist_grade == 3 or (ki67 is not None and ki67 > 20)):
+        flags.append("A Luminal A prediction alongside high-grade or high-proliferation features "
+                     "should prompt consideration of Luminal B.")
+    for name, p in (("ER", er_c), ("PR", pr_c)):
+        if p is not None and 40 <= p <= 60:
+            flags.append(f"{name} probability ({p}%) is close to 50%, so the predicted {name} "
+                         "status is indeterminate.")
+    return flags
+
+def receptor_subtype_agreement(subtype, er, pr, her2):
+    """Fixed-rule check of the predicted subtype against the predicted receptors.
+    Triple Negative = ER-, PR-, HER2-; Luminal A/B = (ER+ or PR+) and HER2-; HER2(+) = HER2+.
+    Returns 'agrees', 'partly disagrees (...)' or 'disagrees (...)'."""
+    pos = lambda s: s == "Positive"
+    if subtype == "Triple Negative":
+        checks = [(not pos(er), "ER is predicted Positive"),
+                  (not pos(pr), "PR is predicted Positive"),
+                  (not pos(her2), "HER2 is predicted Positive")]
+        expected = "ER-, PR- and HER2-"
+    elif subtype in ("Luminal A", "Luminal B"):
+        checks = [(pos(er) or pos(pr), "ER and PR are both predicted Negative"),
+                  (not pos(her2), "HER2 is predicted Positive")]
+        expected = "ER+ or PR+, with HER2-"
+    elif subtype == "HER2(+)":
+        checks = [(pos(her2), "HER2 is predicted Negative")]
+        expected = "HER2+"
+    else:
+        return "not assessable"
+    failed = [why for ok, why in checks if not ok]
+    if not failed:
+        return "agrees"
+    detail = f"{'; '.join(failed)}; {subtype} expects {expected}"
+    return f"{'disagrees' if len(failed) == len(checks) else 'partly disagrees'} ({detail})"
+
+# Home-page review priority: ranks saved cases for clinician REVIEW, not treatment urgency.
+REVIEW_TUMOUR_MM      = 50    # tumour size above this counts as a high-risk feature (T3)
+REVIEW_HIGH_SCORE     = 7     # score >= this -> High review priority
+REVIEW_MEDIUM_SCORE   = 4     # score >= this -> Medium
+
+def review_priority(case):
+    """(level, score, [(reason, kind)]) for one saved case, from clinician-entered features
+    (kind 'risk', 2 points each), model-consistency checks ('check', 1 point) and
+    workflow gaps ('todo', 1 point)."""
+    def num(v):
+        return None if v is None or (isinstance(v, float) and np.isnan(v)) else float(v)
+    grade, ki67, size = num(case.get("hist_grade")), num(case.get("ki67")), num(case.get("tumour_size"))
+    nodes, subtype    = str(case.get("lymph_nodes") or ""), case.get("molecular_subtype")
+    reasons = []
+    if nodes.startswith("N+"):
+        reasons.append((f"Node positive {nodes[2:]}", "risk"))
+    if size is not None and size > REVIEW_TUMOUR_MM:
+        reasons.append((f"Tumour {size:g} mm", "risk"))
+    if grade == 3:
+        reasons.append(("Grade 3", "risk"))
+    if ki67 is not None and ki67 > 20:
+        reasons.append((f"Ki-67 {ki67:g}%", "risk"))
+    agreement = receptor_subtype_agreement(subtype, case.get("er_status"),
+                                           case.get("pr_status"), case.get("her2_status"))
+    if agreement not in ("agrees", "not assessable"):
+        reasons.append(("Subtype vs receptors mismatch", "check"))
+    conf = num(case.get("confidence"))
+    if conf is not None and conf < SUBTYPE_TIE_MAX_PROB:
+        reasons.append((f"Low subtype probability ({conf:g}%)", "check"))
+    if ki67 is not None and ((grade == 3 and ki67 < 14) or (grade == 1 and ki67 > 30)):
+        reasons.append(("Unusual grade / Ki-67 combination", "check"))
+    if subtype in ("Triple Negative", "HER2(+)"):
+        reasons.append((f"Predicted {subtype}: confirm by IHC", "check"))
+    if not case.get("has_report"):
+        reasons.append(("No report generated", "todo"))
+    score = sum(2 if kind == "risk" else 1 for _, kind in reasons)
+    level = ("High" if score >= REVIEW_HIGH_SCORE else
+             "Medium" if score >= REVIEW_MEDIUM_SCORE else "Routine")
+    return level, score, reasons
+
+def _facts_text(d, indent=""):
+    """Render the facts dict as an indented plain-text list for the prompt."""
+    out = []
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.append(f"{indent}- {k}:")
+            out.append(_facts_text(v, indent + "    "))
+        elif isinstance(v, list):
+            out.append(f"{indent}- {k}: " + ("none" if not v else ""))
+            out.extend(f"{indent}    * {x}" for x in v)
+        else:
+            out.append(f"{indent}- {k}: {v}")
+    return "\n".join(out)
+
+# ── Report content (shared by both PDFs, the on-screen preview and the AI prompt) ─────────────
+# Plain reliability label per receptor, from the deployed model's TEST-set AUC (about_numbers.json)
+RELIABILITY_HIGHER_AUC   = 0.80   # AUC at or above this -> "higher"
+RELIABILITY_MODERATE_AUC = 0.75   # AUC at or above this -> "moderate"; below -> "low"
+RELIABILITY_RULE = (f"Reliability: higher = test AUC {RELIABILITY_HIGHER_AUC:.2f} or more; moderate = "
+                    f"{RELIABILITY_MODERATE_AUC:.2f} to {RELIABILITY_HIGHER_AUC:.2f}; low = below "
+                    f"{RELIABILITY_MODERATE_AUC:.2f}, or a probability within {MARKER_INDETERMINATE_BAND} "
+                    "points of 50%.")
+OVERALL_CONFIDENCE_RULE = (f"Overall confidence: very low if the top subtype is below {SUBTYPE_TIE_MAX_PROB}% or "
+                           f"within {SUBTYPE_TIE_MIN_GAP} points of the runner-up; otherwise low below 60%, "
+                           "moderate below 80%, higher from 80%.")
+PROBABILITY_NOTE = ("Probabilities are raw, uncalibrated model outputs for the predicted class, not the chance "
+                    "that the prediction is correct.")
+
+def marker_reliability(task, prob):
+    """'higher' / 'moderate' / 'low' for ER, PR or HER2: the test AUC of the deployed model
+    (results/about_numbers.json), downgraded to 'low' when this case's probability is near 50%."""
+    m = active_metrics()
+    if not m or (prob is not None and abs(prob - 50) <= MARKER_INDETERMINATE_BAND):
+        return "low"
+    auc = m[task]["auc"]
+    return "higher" if auc >= RELIABILITY_HIGHER_AUC else "moderate" if auc >= RELIABILITY_MODERATE_AUC else "low"
+
+def _ranked_subtypes(subtype, conf, subtype_probs):
+    probs = subtype_probs or {subtype: conf}
+    return sorted(((k, float(v)) for k, v in probs.items() if v is not None), key=lambda kv: -kv[1])
+
+def overall_confidence(subtype, conf, subtype_probs):
+    """(level, one-line sentence) for the subtype call: top probability and margin to the runner-up."""
+    ranked = _ranked_subtypes(subtype, conf, subtype_probs)
+    (top_n, top_p), run = ranked[0], (ranked[1] if len(ranked) > 1 else None)
+    if subtype_tie_flag(subtype_probs):
+        level = "very low (indeterminate)"
+    else:
+        level = "low" if top_p < 60 else "moderate" if top_p < 80 else "higher"
+    line = f"Overall confidence: {level}. {top_n} {top_p:.1f}%"
+    line += (f", {top_p - run[1]:.1f} percentage points ahead of {run[0]} ({run[1]:.1f}%)." if run else ".")
+    return level, line
+
+def ki67_subtype_note(subtype, ki67):
+    """Fixed-rule comparison of Ki-67 with the study's subtype definitions (Luminal A <= 20% < Luminal B)."""
+    if ki67 is None:
+        return "Ki-67 was not provided, so it cannot be compared with the subtype."
+    if subtype == "Luminal A":
+        return (f"Ki-67 {ki67:g}% is within the study's Luminal A range (20% or less)." if ki67 <= 20 else
+                f"Ki-67 {ki67:g}% is above the study's Luminal A cut-off (20%); by the study's labelling rule "
+                "it would point to Luminal B.")
+    if subtype == "Luminal B":
+        return (f"Ki-67 {ki67:g}% is within the study's Luminal B range (above 20%)." if ki67 > 20 else
+                f"Ki-67 {ki67:g}% is at or below the study's Luminal B cut-off (20%); by the study's labelling "
+                "rule it would point to Luminal A.")
+    return f"Ki-67 is not part of the {subtype} definition used in this study."
+
+def _clinical_values(d):
+    """Display value per clinical feature (None = not provided, so the training average was used)."""
+    ln = d.get("lymph_nodes")
+    return {"age":          f"{float(d['age']):g} years" if d.get("age") else None,
+            "tumour_size":  f"{float(d['tumour_size']):g} mm" if d.get("tumour_size") else None,
+            "hist_grade":   f"{int(d['hist_grade'])}" if d.get("hist_grade") else None,
+            "lymph_nodes":  ln if ln not in (None, "", "Unknown", "Not provided") else None,
+            "ki67_numeric": f"{float(d['ki67']):g}%" if d.get("ki67") is not None else None}
+
+def _receptor_agreement_sentence(subtype, er, pr, her2):
+    """receptor_subtype_agreement() as a plain sentence."""
+    agr = receptor_subtype_agreement(subtype, er, pr, her2)
+    if agr == "agrees":
+        return f"The predicted receptors agree with {subtype}."
+    if agr == "not assessable":
+        return "Agreement between the predicted receptors and the subtype cannot be assessed."
+    return f"The predicted receptors {agr}."
+
+def report_facts(d):
+    """Every number and judgement in the report's Interpretation, computed here (never by the LLM).
+    `d` holds the case: er/pr/her2 (+ _c probabilities), subtype, conf, subtype_probs, ki67, age,
+    tumour_size, hist_grade, lymph_nodes and contributions."""
+    subtype = d["subtype"]
+    ranked  = _ranked_subtypes(subtype, d.get("conf"), d.get("subtype_probs"))
+    run     = ranked[1] if len(ranked) > 1 else None
+    level, _ = overall_confidence(subtype, d.get("conf"), d.get("subtype_probs"))
+    surrogate = receptor_surrogate_subtype(d["er"], d["pr"], d["her2"], d.get("ki67"))
+    vals = _clinical_values(d)
+    towards, away, little, not_given = [], [], [], []
+    image_alone = with_inputs = "not available"
+    sc = (d.get("contributions") or {}).get("subtype")
+    if sc and sc.get("contrib"):
+        image_alone = f"{sc['reference']:.1f}% {subtype}"
+        with_inputs = f"{sc['full']:.1f}% {subtype}"
+        for k, v in sorted(sc["contrib"].items(), key=lambda kv: -abs(kv[1])):
+            name = CLINICAL_DISPLAY[k]
+            if vals.get(k) is None:
+                not_given.append(f"{name} (not provided; training average used)")
+            elif abs(v) < 0.05:
+                little.append(f"{name} {vals[k]} ({v:+.1f} points)")
+            else:
+                (towards if v > 0 else away).append(f"{name} {vals[k]} ({v:+.1f} points)")
+    receptors = {}
+    for m in ("ER", "PR", "HER2"):
+        p = d.get(f"{m.lower()}_c")
+        receptors[m] = {"result": marker_status(d[m.lower()], p),
+                        "probability": "not available" if p is None else f"{float(p):.1f}%",
+                        "reliability": marker_reliability(m, p)}
+    return {
+        "predicted_subtype": f"{ranked[0][0]} ({ranked[0][1]:.1f}%)",
+        "runner_up_subtype": f"{run[0]} ({run[1]:.1f}%)" if run else "not available",
+        "margin_percentage_points": f"{ranked[0][1] - run[1]:.1f}" if run else "not available",
+        "overall_confidence": level,
+        "receptor_predictions": receptors,
+        "image_alone": image_alone,
+        "with_patient_inputs": with_inputs,
+        "inputs_pushing_towards_predicted_subtype": towards,
+        "inputs_pushing_away_from_predicted_subtype": away,
+        "inputs_with_little_effect": little,
+        "inputs_not_provided": not_given,
+        "receptors_versus_subtype": _receptor_agreement_sentence(subtype, d["er"], d["pr"], d["her2"]),
+        "subtype_implied_by_predicted_receptors_and_ki67": surrogate or "not assessable",
+        "ki67_and_subtype": ki67_subtype_note(subtype, d.get("ki67")),
+    }
+
+# Section 3 of the reports: five labelled lines, written by Gemini or by the template below
+INTERP_LABELS = ("What was predicted", "How sure the model is", "Image alone versus this patient's inputs",
+                 "Clinical inputs that moved the prediction", "Agreement between receptors, Ki-67 and subtype")
+# The AI version adds two labelled parts after the five lines; the template never has them
+AI_EXTRA_LABELS = ("Patch description", "Management context")
+AI_LABELS = INTERP_LABELS + AI_EXTRA_LABELS
+MDT_SENTENCE = "Management is decided by the multidisciplinary team."   # last sentence of every interpretation
+# Images sent to Gemini: the top-attention patches only (the PDF still shows ATTN_SHARE_TOP_K of them)
+AI_PATCHES_FOR_GEMINI = 3
+AI_PATCH_PX, AI_PATCH_JPEG_QUALITY = 224, 80
+AI_PATCH_DISCLAIMER = ("Patch description and management context are AI-written from 3 sampled patches, not "
+                       "validated for histopathology, and not a diagnosis.")
+AI_TEXT_ONLY_DISCLAIMER = ("Management context is AI-written, not validated for histopathology, and not a diagnosis. "
+                           "No patch images were sent for this summary.")
+NO_IMAGES_PATCH_TEXT = "Not available: the patch images could not be sent, so no patch description was written."
+TEXT_ONLY_SOURCE_NOTE = "text only: patch images not sent"
+
+def template_interpretation(f):
+    """The same five labelled lines as the AI interpretation, built from the facts with fixed wording."""
+    sub = f["predicted_subtype"].rsplit(" (", 1)[0]
+    rp  = f["receptor_predictions"]
+    rec = ", ".join(f"{m} {r['result']} ({r['probability']})" for m, r in rp.items())
+    l1 = (f"The model predicted {f['predicted_subtype']}"
+          + (f", with {f['runner_up_subtype']} as the runner-up." if f["runner_up_subtype"] != "not available" else ".")
+          + f" Receptor predictions: {rec}.")
+    l2 = (f"Overall confidence is {f['overall_confidence']}"
+          + (f": the top two subtypes are {f['margin_percentage_points']} percentage points apart."
+             if f["margin_percentage_points"] != "not available" else ".")
+          + " The probabilities are raw model outputs, not the chance that the prediction is correct.")
+    if f["image_alone"] == "not available":
+        l3 = "Input contributions are not available for this case."
+        l4 = "Input contributions are not available for this case."
+    else:
+        l3 = (f"With all {N_CLIN_WORD} clinical inputs set to the training average, the same image gave {f['image_alone']}; "
+              f"with this patient's inputs the model gave {f['with_patient_inputs']}.")
+        parts = []
+        for key, lead in (("inputs_pushing_towards_predicted_subtype", f"Towards {sub}"),
+                          ("inputs_pushing_away_from_predicted_subtype", f"Away from {sub}"),
+                          ("inputs_with_little_effect", "Little effect"),
+                          ("inputs_not_provided", "Not provided")):
+            if f[key]:
+                parts.append(f"{lead}: {'; '.join(f[key])}.")
+        l4 = " ".join(parts) + " These values show what the prediction relied on, not causation."
+    l5 = f["receptors_versus_subtype"] + " " + f["ki67_and_subtype"]
+    implied = f["subtype_implied_by_predicted_receptors_and_ki67"]
+    if implied not in ("not assessable", sub):
+        l5 += f" Together, the predicted receptors and Ki-67 would imply {implied}."
+    # No management context in the template, but it ends with the same fixed sentence as the AI text
+    return "\n".join(f"{lbl}: {txt}" for lbl, txt in zip(INTERP_LABELS, (l1, l2, l3, l4, l5))) + "\n" + MDT_SENTENCE
+
+def parse_interpretation(text, labels=INTERP_LABELS):
+    """[(label, text)] for the labelled lines in order (the five template lines by default, or AI_LABELS),
+    or None if `text` lacks that structure. Text after the last label belongs to the last line."""
+    if not text:
+        return None
+    pats = [re.compile(r"^[\s*#\-\d.)]*" + re.escape(lbl) + r"\s*[:\-]\s*(.*)$", re.I) for lbl in labels]
+    items = []
+    for raw in text.replace("\r", "").split("\n"):
+        line = raw.strip().replace("**", "").replace("’", "'")
+        if not line:
+            continue
+        k = len(items)
+        m = pats[k].match(line) if k < len(pats) else None
+        if m:
+            items.append([labels[k], m.group(1).strip()])
+        elif items:
+            items[-1][1] = (items[-1][1] + " " + line).strip()
+        else:
+            return None                      # text before the first label
+    if len(items) != len(labels) or any(not body for _, body in items):
+        return None
+    return [tuple(i) for i in items]
+
+_NUM_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
+_NAME_NUMS_RE = re.compile(r"Ki-67|HER2|ViT-S/16|ResNet-18|H&E|CDK4/6|PD-L1|BRCA1/2|BRCA1|BRCA2|PARP1", re.I)
+
+def _unknown_numbers(text, facts):
+    """Numbers in `text` that do not appear in the facts (names such as Ki-67 / HER2 are ignored)."""
+    allowed = set(_NUM_RE.findall(_facts_text(facts))) | {"1", "2", "3", "4", "5"}
+    return sorted(set(_NUM_RE.findall(_NAME_NUMS_RE.sub(" ", text))) - allowed)
+
+def _interpretation_problems(text, facts):
+    """[(kind, explanation)] for an AI interpretation that breaks a rule; [] if it is acceptable.
+    Checks: the seven labelled parts in order, the fixed last sentence, and that every number is in the facts."""
+    problems = []
+    if parse_interpretation(text, AI_LABELS) is None:
+        problems.append(("format", "it must be exactly seven lines, each starting with one of these labels, in "
+                                   "this order: " + "; ".join(AI_LABELS)))
+    if not text.rstrip().endswith(MDT_SENTENCE):
+        problems.append(("ending", f'it must end with exactly this sentence: "{MDT_SENTENCE}"'))
+    unknown = _unknown_numbers(text, facts)
+    if unknown:
+        problems.append(("numbers", "it used numbers that are not in CASE FACTS: " + ", ".join(unknown)))
+    return problems
+
+def _interpretation_prompt(facts, with_images=True):
+    k = AI_PATCHES_FOR_GEMINI
+    if with_images:
+        seen = (f"- You also receive {k} image patches (H&E, {AI_PATCH_PX} px), the {k} tiles the model gave the most "
+                f"attention. You see these {k} sampled patches only, not the whole slide, and no heatmap.")
+        patch_line = (f"{AI_EXTRA_LABELS[0]}: one to three sentences describing only what is visible in the {k} patches, "
+                      'in careful language ("appears", "may"). Do not claim tumour boundaries or a diagnosis. If the '
+                      "patches seem inconsistent with the predicted subtype or receptor results, say so neutrally.")
+    else:
+        seen = "- No images were sent with this request: you have not seen the slide or any patch."
+        patch_line = f"{AI_EXTRA_LABELS[0]}: write exactly: {NO_IMAGES_PATCH_TEXT}"
+    return f"""You are writing the "Interpretation" section of a decision-support report for pathologists at Universiti Malaya Medical Centre (UMMC), Malaysia. A deep learning model ({BACKBONE_NAME}) analysed one breast cancer H&E slide image together with {N_CLIN_WORD} clinical inputs (age, tumour size, histological grade, lymph nodes, Ki-67).
+
+CASE FACTS (computed by the software; these are the ONLY facts and numbers you may use):
+{_facts_text(facts)}
+
+Notes on the facts:
+- image_alone is the predicted-subtype probability from the same image with all {N_CLIN_WORD} clinical inputs set to the training average. with_patient_inputs is the probability with this patient's values.
+- The points next to each input are exact Shapley values: how much that input moved the predicted-subtype probability, in percentage points. They show what the prediction relied on, not causation.
+- Probabilities are raw, uncalibrated model outputs.
+{seen}
+
+Write exactly seven lines, in this order. Start each line with its label exactly as written below, then a colon, then one to three short sentences in plain words for a clinician:
+{INTERP_LABELS[0]}: the predicted subtype with its probability and the runner-up; the three receptor results with their probabilities.
+{INTERP_LABELS[1]}: the overall_confidence and the margin in percentage points; say that the probabilities are raw model outputs.
+{INTERP_LABELS[2]}: compare image_alone with with_patient_inputs, quoting both numbers. If they are "not available", say that input contributions are not available.
+{INTERP_LABELS[3]}: which inputs pushed towards and which pushed away from the predicted subtype, with their points. Mention inputs_not_provided only if that list is not empty. Say that this shows reliance, not causation.
+{INTERP_LABELS[4]}: state receptors_versus_subtype and ki67_and_subtype as given; if subtype_implied_by_predicted_receptors_and_ki67 differs from the predicted subtype, say so.
+{patch_line}
+{AI_EXTRA_LABELS[1]}: a short, general management context for the predicted subtype: name drug classes or approaches only, with no doses, no regimens and no patient-specific advice. End this line with exactly this sentence: "{MDT_SENTENCE}"
+
+HARD RULES:
+- Never override the model's predicted subtype or receptor results.
+- Use only numbers that appear in CASE FACTS, copied exactly as written there; do not invent percentages or statistics.
+- Never say that an input caused, drove, determines or explains the subtype; say the prediction "relied on" it.
+- Do not state a stage, prognosis or survival for this patient.
+- Plain text only: no markdown, bullets, headings or emoji; nothing before the first line and nothing after the final sentence."""
+
+def gemini_patch_jpegs(gallery, k=AI_PATCHES_FOR_GEMINI):
+    """JPEG bytes of the top-k attention patches (H&E only, no overlay), resized to AI_PATCH_PX and saved
+    without metadata: no patient ID, file name or case ID is in the bytes. [] if there are none."""
+    try:
+        out = []
+        for g in sorted(gallery or [], key=lambda g: g.get("rank", 0))[:k]:
+            img = Image.fromarray(np.asarray(g["patch"])).convert("RGB")
+            img = img.resize((AI_PATCH_PX, AI_PATCH_PX), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=AI_PATCH_JPEG_QUALITY)
+            out.append(buf.getvalue())
+        return out
+    except Exception as e:
+        log.warning("Patch images for Gemini skipped: %s", type(e).__name__)
+        return []
+
+def _with_fixed_patch_line(text):
+    """Text-only answers: the patch description is always the fixed 'not available' sentence."""
+    items = parse_interpretation(text, AI_LABELS)
+    if not items:
+        return text
+    return "\n".join(f"{lbl}: {NO_IMAGES_PATCH_TEXT if lbl == AI_EXTRA_LABELS[0] else body}" for lbl, body in items)
+
+def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
+                        er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
+                        menopausal=None, lymph_nodes=None, family_history=False,
+                        subtype_probs=None, n_patches=None, attn_vals=None, contributions=None, gallery=None):
+    """Section 3 (Interpretation) of the detailed report: (text, source, error).
+    Gemini writes it from report_facts and the top AI_PATCHES_FOR_GEMINI attention patches (from `gallery`).
+    If the call with images fails, it is retried once without images. An answer with the wrong structure,
+    without the fixed last sentence, or with numbers not in the facts is regenerated once; if it fails again,
+    or every call fails, the fixed template is used. Only rule categories are logged, never the generated
+    text. menopausal / n_patches etc. are accepted for old callers."""
+    d = dict(er=er, pr=pr, her2=her2, subtype=subtype, conf=confidence, ki67=ki67, er_c=er_c, pr_c=pr_c,
+             her2_c=her2_c, age=age, tumour_size=tumour_size, hist_grade=hist_grade, lymph_nodes=lymph_nodes,
+             subtype_probs=subtype_probs, contributions=contributions)
+    facts = report_facts(d)
+    template = template_interpretation(facts)
+    images = gemini_patch_jpegs(gallery)
+    use_images, extra, problems = bool(images), "", []
+    for attempt in range(2):
+        text, model, err = _call_gemini(_interpretation_prompt(facts, use_images) + extra,
+                                        images if use_images else None)
+        if not text and use_images:
+            log.warning("Gemini call with %d patch images failed (%s); retrying once without images", len(images), err)
+            use_images = False
+            text, model, err = _call_gemini(_interpretation_prompt(facts, False) + extra)
+        if not text:
+            log.error("All Gemini models failed; using template interpretation (last error: %s)", err)
+            return template, TEMPLATE_SOURCE, err
+        text = _strip_emoji(text).strip()
+        if not use_images:
+            text = _with_fixed_patch_line(text)
+        problems = _interpretation_problems(text, facts)
+        if not problems:
+            return text, (f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"), None
+        log.warning("Gemini output (%s) rejected (%s)%s", model, ", ".join(k for k, _ in problems),
+                    "; regenerating once" if attempt == 0 else "")
+        extra = ("\n\nYour previous answer was rejected because " + "; and ".join(p for _, p in problems)
+                 + ". Write it again and follow every rule.")
+    log.error("Regenerated output still broke the rules (%s); using template interpretation",
+              ", ".join(k for k, _ in problems))
+    return template, TEMPLATE_SOURCE, "output rejected: " + ", ".join(k for k, _ in problems)
+
+# Emoji / pictographs (incl. variation selectors, ZWJ, keycaps, tag sequences). Arrows,
+# dashes and maths symbols are left alone; the PDF's _latin1 handles those.
+EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u231A\u231B\u23E9-\u23F3"
+                      r"\u23F8-\u23FA\uFE0E\uFE0F\u200D\u20E3\U000E0020-\U000E007F]")
+
+def _strip_emoji(text):
+    """Remove emoji from LLM text; tidies the spaces they leave behind."""
+    if not text or not EMOJI_RE.search(text):
+        return text
+    text = EMOJI_RE.sub("", text)
+    return "\n".join(re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.split("\n"))
+
+def _call_gemini(prompt, images=None):
+    """Try each model in the chain; retry 429/503 with backoff. `images`: optional list of JPEG bytes,
+    sent as image parts before the text prompt. Returns (text, model, last_error)."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        log.error("Gemini call skipped: GEMINI_API_KEY not set in .env")
+        return None, None, "GEMINI_API_KEY not set"
+    from google import genai   # imported on first use (keeps start-up fast)
+    # SDK retries disabled; retries are handled below so each attempt is logged
+    client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(
+        timeout=GEMINI_TIMEOUT_MS, retry_options=genai.types.HttpRetryOptions(attempts=1),
+    ))
+    contents = ([genai.types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in images] + [prompt]
+                if images else prompt)
+    last_err = None
+    for model in dict.fromkeys([LLM_MODEL, *FALLBACK_LLM_MODELS]):
+        for attempt in range(len(GEMINI_RETRY_WAITS) + 1):
+            try:
+                # Generous output limit: "thinking" tokens count towards it
+                resp = client.models.generate_content(
+                    model=model, contents=contents,
+                    config={"max_output_tokens": 8192},
+                )
+                text = (resp.text or "").strip()
+                if not text:
+                    reason = resp.candidates[0].finish_reason if resp.candidates else "no candidates"
+                    raise ValueError(f"empty response (finish_reason={reason})")
+                return text, model, None
+            except Exception as e:
+                status = getattr(e, "code", None)
+                log.warning("Gemini call failed: model=%s attempt=%d exception=%s status=%s message=%s",
+                            model, attempt + 1, type(e).__name__, status, e)
+                last_err = f"{model}: {status or type(e).__name__}"
+                if status in GEMINI_RETRYABLE and attempt < len(GEMINI_RETRY_WAITS):
+                    time.sleep(GEMINI_RETRY_WAITS[attempt])
+                    continue
+                break   # 400/403/404, timeouts and other errors: move to the next model
+    return None, None, last_err
+
+
+def marker_status(status, prob):
+    """'Positive' / 'Negative', or 'Indeterminate' if the probability is within 50 +/- band."""
+    if prob is not None and abs(prob - 50) <= MARKER_INDETERMINATE_BAND:
+        return "Indeterminate"
+    return status
