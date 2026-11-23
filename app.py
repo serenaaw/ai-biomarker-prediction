@@ -1,14 +1,13 @@
 import streamlit as st
 import os, io, re, base64, json, time, logging, html, math, hmac
 import numpy as np
-import pandas as pd
 from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import importlib.util, threading
-# Imported where they are used, to keep start-up fast: torchvision (ResNet only, ~6 s),
-# timm (ViT only), google.genai (AI summary), fpdf (PDF reports), cv2 (slide processing and
+# Imported where they are used, to keep start-up fast:
+# pandas (tables and charts), timm (ViT model), google.genai (AI summary), fpdf (PDF reports), cv2 (slide processing and
 # heatmaps), plotly and altair (charts).
 from dotenv import load_dotenv
 import sqlite3
@@ -38,21 +37,17 @@ SUBTYPE_TEXT          = {"Luminal A": "#1D4ED8", "Luminal B": "#6D28D9",
 DB_PATH               = "hospital.db"
 # Logo shown in the app UI (transparent background); the PDF keeps UM_Logo.png
 UI_LOGO               = "logo_transparent.png" if os.path.exists("logo_transparent.png") else "UM_Logo.png"
-MODEL_PATH            = "best_mil_breast_cancer_model.pth"
 VIT_CKPT_PATH         = os.getenv("VIT_CKPT_PATH", "best_mil_vit_model.pth")
 
-# Active backbone, chosen at startup: "vit" (default) or "resnet18". Only this one is loaded.
-MODEL_BACKBONE        = os.getenv("MODEL_BACKBONE", "vit").strip().lower()
-if MODEL_BACKBONE not in ("resnet18", "vit"):
-    raise ValueError(f"MODEL_BACKBONE must be 'resnet18' or 'vit', got {MODEL_BACKBONE!r}")
-BACKBONE_NAME         = {"resnet18": "ResNet-18 attention-MIL", "vit": "ViT-S/16 attention-MIL"}[MODEL_BACKBONE]
-GRADCAM_LAYER         = {"resnet18": "ResNet layer4", "vit": "the last ViT block (norm1)"}[MODEL_BACKBONE]
+# The deployed model: ViT-S/16 attention-MIL (the only backbone the app loads)
+BACKBONE_NAME         = "ViT-S/16 attention-MIL"
+GRADCAM_LAYER         = "the last ViT block (norm1)"
 
 # Training patches were 256x256 tiles (filenames {pid}_{n}_{x}_{y}, coords step 256)
-# resized to 224 by val_transforms — extract the same way at inference.
+# resized to 224 by patch_transforms — extract the same way at inference.
 PATCH_SIZE            = 256
-# Training bag sizes (ResNet-18 max 70, ViT max 40); also bounds CPU time/memory
-MAX_PATCHES           = {"resnet18": 70, "vit": 40}[MODEL_BACKBONE]
+# Training bag size of the ViT model (max 40); also bounds CPU time/memory
+MAX_PATCHES           = 40
 # Tissue test per tile: keep it if >= TILE_TISSUE_FRAC of its pixels have HSV saturation
 # > TILE_SAT_THRESHOLD (drops pale/empty glass that the white test misses). If fewer than
 # TILE_MIN_TILES pass, the fraction is relaxed and the case is flagged as low tissue content.
@@ -78,7 +73,7 @@ MARKER_INDETERMINATE_BAND = 10   # ER/PR/HER2 probability within 50 +/- this is 
 # results/about_numbers.json, written by results/make_about_numbers.py from saved predictions
 # (TEST split only). No performance number is typed into this file.
 ABOUT_NUMBERS_PATH    = os.path.join("results", "about_numbers.json")
-ABOUT_ACTIVE_BACKBONE = {"resnet18": "ResNet-18", "vit": "ViT-S/16"}[MODEL_BACKBONE]
+ABOUT_ACTIVE_BACKBONE = "ViT-S/16"   # deployed model's key in about_numbers.json
 ABOUT_TASKS           = ["ER", "PR", "HER2", "Subtype"]
 
 def load_about_numbers():
@@ -553,12 +548,14 @@ ADMIN_CASE_COLUMNS = [
 def _csv_safe(df):
     """Stop spreadsheet formula injection: text cells starting with = + - @ (or tab/CR) get a
     leading apostrophe. Numbers are left as they are."""
+    import pandas as pd
     def fix(v):
         return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
     # Any non-numeric column (object or pandas string dtype) is checked cell by cell
     return df.apply(lambda col: col if pd.api.types.is_numeric_dtype(col) else col.map(fix))
 
 def admin_cases_df():
+    import pandas as pd
     conn = get_db()
     try:
         have = {"p":  {r["name"] for r in conn.execute("PRAGMA table_info(patients)")},
@@ -573,6 +570,7 @@ def admin_cases_df():
 
 def admin_users_df():
     """username, full name, role, created_at. The password column is never selected."""
+    import pandas as pd
     conn = get_db()
     try:
         have = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
@@ -640,60 +638,18 @@ def render_admin_page(user):
                    "are never included. created_at is blank for accounts made before it was recorded.")
 
 # ── Model Architecture ─────────────────────────────────────────────────────────
-class BreastCancerMILModel(nn.Module):
-    """Exact replica of ResNet18AttentionMIL from FYP Model/02_train_unfreeze_4_1.ipynb.
-    Attribute names must match the checkpoint keys — it is loaded with strict=True,
-    so any mismatch fails loudly instead of silently leaving layers random."""
-    def __init__(self):
-        super().__init__()
-        import torchvision.models as models   # loaded only when the ResNet backbone is used
-        resnet = models.resnet18(weights=None)
-        self.feature_extractor = nn.Sequential(*list(resnet.children())[:-1])
-        self.attention = nn.Sequential(
-            nn.Linear(512, 128), nn.Tanh(), nn.Linear(128, 1)
-        )
-        self.clinical_encoder = nn.Sequential(
-            nn.Linear(NUM_CLINICAL_FEATURES, 64), nn.ReLU(), nn.Dropout(0.2),
-            nn.Linear(64, 64), nn.ReLU(), nn.Dropout(0.2),
-            nn.Linear(64, CLINICAL_EMBED_DIM), nn.ReLU(),
-        )
-        self.fusion = nn.Sequential(
-            nn.Linear(512 + CLINICAL_EMBED_DIM, 256), nn.ReLU(), nn.Dropout(0.3)
-        )
-        self.er_head      = nn.Linear(256, 2)
-        self.pr_head      = nn.Linear(256, 2)
-        self.her2_head    = nn.Linear(256, 2)
-        self.subtype_head = nn.Linear(256, 4)
-
-    def embed_patches(self, x):
-        """(N,3,224,224) -> (N,512) patch features."""
-        return self.feature_extractor(x).flatten(1)
-
-    def predict_from_features(self, feats, clinical):
-        """Attention pooling + clinical fusion + heads (same maths as training forward)."""
-        attn  = torch.softmax(self.attention(feats).T, dim=1)    # (1, N)
-        bag   = torch.mm(attn, feats)                            # (1, 512)
-        clin  = self.clinical_encoder(clinical)                  # (1, 64)
-        fused = self.fusion(torch.cat([bag, clin], dim=1))       # (1, 256)
-        return {
-            "ER":      self.er_head(fused),
-            "PR":      self.pr_head(fused),
-            "HER2":    self.her2_head(fused),
-            "subtype": self.subtype_head(fused),
-        }, attn
-
 # ViT config (must match training) — from 04_gradcam_vit.ipynb
 VIT_MODEL_NAME = 'vit_small_patch16_224.augreg_in21k_ft_in1k'; VIT_DIM = 384
 VIT_MEAN, VIT_STD = (0.5, 0.5, 0.5), (0.5, 0.5, 0.5)   # timm pretrained_cfg for this model
 VIT_GRID = 14   # 224 / 16
 
 class ViTAttentionMIL(nn.Module):
-    """ViT-S/16 + attention-MIL + clinical fusion + 4 task heads (same design as ResNet18/50 variants).
+    """ViT-S/16 + attention-MIL + clinical fusion + 4 task heads (same design as the ResNet-18/50 models compared on the About page).
     Copied from 04_gradcam_vit.ipynb; embed_patches/predict_from_features split forward() for the app."""
     def __init__(self, num_classes_er=2, num_classes_pr=2, num_classes_her2=2,
                  num_classes_subtype=4, sub_batch_size=8, pretrained=True):
         super().__init__()
-        import timm   # loaded only when the ViT backbone is used
+        import timm   # imported here, not at start-up
         # 1. ViT feature extractor: num_classes=0 -> returns the pooled CLS embedding (384-d)
         self.feature_extractor = timm.create_model(VIT_MODEL_NAME, pretrained=pretrained, num_classes=0)
         # 2. Attention aggregator
@@ -747,18 +703,15 @@ class ViTAttentionMIL(nn.Module):
 
 # ── Load resources once ────────────────────────────────────────────────────────
 @st.cache_resource
-def load_model(backbone=MODEL_BACKBONE):
+def load_model():
     """Returns (model, error_message). Never falls back to a fake model."""
-    path = VIT_CKPT_PATH if backbone == "vit" else MODEL_PATH
+    path = VIT_CKPT_PATH
     if not os.path.exists(path):
         return None, f"Checkpoint '{path}' not found."
     try:
-        if backbone == "vit":
-            if importlib.util.find_spec("timm") is None:
-                return None, "The ViT backbone needs the 'timm' package (pip install timm)."
-            model = ViTAttentionMIL(sub_batch_size=8, pretrained=False)
-        else:
-            model = BreastCancerMILModel()
+        if importlib.util.find_spec("timm") is None:
+            return None, "The ViT backbone needs the 'timm' package (pip install timm)."
+        model = ViTAttentionMIL(sub_batch_size=8, pretrained=False)
         state = torch.load(path, map_location="cpu", weights_only=True)
         state = state.get("model_state_dict", state.get("state_dict", state))
         model.load_state_dict(state, strict=True)
@@ -790,13 +743,18 @@ def _warm_up_model(model):
             logging.getLogger("ummc.startup").warning("Model warm-up skipped: %s: %s", type(e).__name__, e)
 
 def _preload_and_warm():
-    """Preload thread: load the model (cached), then one warm-up pass. Errors only go to the log."""
+    """Preload thread: load the model (cached), one warm-up pass, then import the page libraries.
+    Errors only go to the log."""
     try:
         model, _ = load_model()
         if model is not None:
             _warm_up_model(model)
     except Exception as e:
         logging.getLogger("ummc.startup").warning("Model preload failed: %s: %s", type(e).__name__, e)
+    try:   # import the page libraries now, so the first Home / About / analysis does not wait for them
+        import pandas, cv2, plotly.express, plotly.graph_objects, altair   # noqa: F401
+    except Exception as e:
+        logging.getLogger("ummc.startup").warning("Library preload failed: %s: %s", type(e).__name__, e)
 
 def wait_for_warm_up():
     """Called just before an analysis: stops a warm-up from starting, waits for one already running."""
@@ -848,9 +806,8 @@ def _make_patch_transform(mean, std):
         return t.sub(m).div(s)
     return transform
 
-val_transforms = _make_patch_transform([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])   # ResNet (ImageNet)
-vit_transforms = _make_patch_transform(list(VIT_MEAN), list(VIT_STD))                  # ViT
-patch_transforms = vit_transforms if MODEL_BACKBONE == "vit" else val_transforms
+vit_transforms = _make_patch_transform(list(VIT_MEAN), list(VIT_STD))
+patch_transforms = vit_transforms
 
 def receptor_surrogate_subtype(er, pr, her2, ki67=None):
     """Surrogate subtype from receptor status, using the SAME rule that produced the
@@ -1103,49 +1060,7 @@ def compute_input_contributions(model, feats, res):
         logging.getLogger("ummc.xai").warning("Input contributions skipped: %s: %s", type(e).__name__, e)
         return None
 
-def largest_contribution(contribs, task="subtype"):
-    """(display name, points) of the input with the largest absolute contribution, or None."""
-    try:
-        c = (contribs or {}).get(task)
-        if not c or not c.get("contrib"):
-            return None
-        k, v = max(c["contrib"].items(), key=lambda kv: abs(kv[1]))
-        return CLINICAL_DISPLAY.get(k, k), float(v)
-    except Exception:
-        return None
-
 # ── Explainability: attention map + Grad-CAM ──────────────────────────────────
-def gradcam_patches(model, patches, feats, clin_t, attn, target_idx, k=GRADCAM_TOP_K):
-    """Class-specific Grad-CAM on the top-k attention patches.
-
-    The top-k patches are re-run through the backbone with gradients enabled and
-    substituted into the bag, so the gradient is of the *bag-level* predicted
-    subtype logit (through attention, clinical fusion and the subtype head)
-    w.r.t. each patch's layer4 activations — not a proxy score."""
-    top    = np.argsort(attn)[::-1][:min(k, len(patches))].copy()
-    layer4 = model.feature_extractor[7]
-    acts   = {}
-    hook   = layer4.register_forward_hook(lambda m, i, o: acts.__setitem__("a", o))
-    try:
-        x = torch.stack([val_transforms(patches[i][0]) for i in top]).requires_grad_(True)
-        with torch.enable_grad():
-            f_top = model.embed_patches(x)
-            acts["a"].retain_grad()
-            bag_feats = feats.clone()
-            bag_feats[torch.from_numpy(top)] = f_top
-            out, _ = model.predict_from_features(bag_feats, clin_t)
-            out["subtype"][0, target_idx].backward()
-        A, G = acts["a"].detach(), acts["a"].grad
-    finally:
-        hook.remove()
-
-    weights = G.mean(dim=(2, 3), keepdim=True)                  # (k,512,1,1)
-    cams    = torch.relu((weights * A).sum(dim=1)).numpy()      # (k,7,7)
-    peak    = cams.max()
-    if peak > 0:
-        cams = cams / peak   # shared scale so weaker patches look weaker
-    return top, cams
-
 def vit_gradcam_bag(model, bag, clinical, task='subtype', class_idx=None, layer='norm1'):
     """
     Class-specific Grad-CAM for the ViT-MIL model (copied from 04_gradcam_vit.ipynb).
@@ -1196,20 +1111,52 @@ def vit_gradcam_bag(model, bag, clinical, task='subtype', class_idx=None, layer=
                 probs=torch.softmax(logits.detach(), 1).cpu().numpy()[0], class_idx=class_idx,
                 outputs={k: v.detach() for k, v in outputs.items()})
 
-def vit_gradcam_patches(model, patches, clin_t, attn, target_idx, k=GRADCAM_TOP_K):
+def _vit_gradcam_top(model, patches, feats, clin_t, top, target_idx):
+    """Same Grad-CAM as vit_gradcam_bag (blocks[-1].norm1, gradient of the bag-level subtype logit), but only
+    the `top` patches are re-run through the ViT with gradients. The other patches use their features from
+    extract_features as constants: each patch goes through the ViT on its own, so the logit and the
+    gradients for the top patches are the same. Returns raw CAMs (len(top),14,14), in `top` order."""
+    acts = []
+    def fwd_hook(mod, inp, out):
+        out.retain_grad()
+        acts.append(out)
+    h = model.feature_extractor.blocks[-1].norm1.register_forward_hook(fwd_hook)
+    try:
+        with torch.enable_grad():
+            # Parameters are frozen, so the input carries the gradient path to the hooked layer
+            x = torch.stack([patch_transforms(patches[i][0]) for i in top]).requires_grad_(True)
+            bag_feats = feats.clone()
+            bag_feats[torch.from_numpy(top)] = model.embed_patches(x)
+            outputs, _ = model.predict_from_features(bag_feats, clin_t)
+            outputs["subtype"].float()[0, target_idx].backward()
+    finally:
+        h.remove()
+    cams = []
+    for a in acts:                                          # sub-batches in order, (B, 197, C)
+        g, a = a.grad, a.detach()
+        w = g[:, 1:, :].mean(dim=1, keepdim=True)           # channel weights from patch tokens
+        cams.append(F.relu((w * a[:, 1:, :]).sum(-1)))      # (B, 196)
+    return torch.cat(cams, 0).reshape(-1, VIT_GRID, VIT_GRID).cpu().numpy()
+
+def vit_gradcam_patches(model, patches, clin_t, attn, target_idx, k=GRADCAM_TOP_K, feats=None):
     """ViT Grad-CAM for the predicted subtype on the whole bag, returned for the top-k
     attention patches at patch resolution. Display only: near-white pixels (all RGB > 235)
     are masked out and each CAM is normalised over tissue pixels only.
+    With `feats` (from extract_features) only the top-k patches are re-run with gradients (same result,
+    faster); without it, the whole bag is (vit_gradcam_bag).
     Returns (top, cams (k,H,W) in [0,1], tissue masks (k,H,W) bool)."""
     import cv2
-    # Parameters are frozen, so the input carries the gradient path to the hooked layer
-    bag = torch.stack([patch_transforms(p) for p, _, _ in patches]).requires_grad_(True)
-    res = vit_gradcam_bag(model, bag, clin_t, task='subtype', class_idx=target_idx)
     top = np.argsort(attn)[::-1][:min(k, len(patches))].copy()
+    if feats is not None:
+        raw = _vit_gradcam_top(model, patches, feats, clin_t, top, target_idx)
+    else:
+        # Parameters are frozen, so the input carries the gradient path to the hooked layer
+        bag = torch.stack([patch_transforms(p) for p, _, _ in patches]).requires_grad_(True)
+        raw = vit_gradcam_bag(model, bag, clin_t, task='subtype', class_idx=target_idx)["cams_raw"][top]
     cams, masks = [], []
-    for i in top:
+    for j, i in enumerate(top):
         patch  = patches[i][0]
-        cam    = cv2.resize(res["cams_raw"][i].astype(np.float32), patch.shape[1::-1],
+        cam    = cv2.resize(raw[j].astype(np.float32), patch.shape[1::-1],
                             interpolation=cv2.INTER_CUBIC).clip(0, None)
         tissue = ~(patch > 235).all(axis=2)
         peak   = cam[tissue].max() if tissue.any() else 0.0
@@ -2137,30 +2084,6 @@ def _pdf_jpeg(arr, width_mm, dpi=150, quality=80):
     buf.seek(0)
     return buf
 
-def _split_summary(summary):
-    """Split the LLM/template summary into (section title, [short paragraphs])."""
-    sections, title, lines = [], None, []
-    for line in summary.replace("\r", "").split("\n"):
-        line = line.strip().strip("*#").strip()
-        if re.match(r"^\d\.\s+[A-Z][A-Z &/-]+$", line):
-            if title or lines:
-                sections.append((title, lines))
-            title, lines = line, []
-        elif line:
-            lines.append(line)
-    sections.append((title, lines))
-
-    out = []
-    for t, ls in sections:
-        paras = []
-        for line in ls:
-            # Break long lines into paragraphs of ~2 sentences
-            sents = re.split(r"(?<=[.!?])\s+(?=[A-Z])", line)
-            for i in range(0, len(sents), 2):
-                paras.append(" ".join(sents[i:i + 2]))
-        out.append((t, paras))
-    return out
-
 def _latin1(text):
     """Core PDF fonts are latin-1 only; LLM text often contains dashes/symbols."""
     for a, b in {"—": "-", "–": "-", "≥": ">=", "≤": "<=", "→": "->", "•": "-",
@@ -2905,7 +2828,7 @@ def _bag_diagram_svg():
         + t(620, "Patient-level label", True) + '</svg>')
 
 def _about_how_it_works():
-    feat = "ViT" if MODEL_BACKBONE == "vit" else "ResNet-18"
+    feat = "ViT"
     names = clinical_input_names()
     steps = [
         ("slide",  "Slide image", "H&amp;E slide uploaded"),
@@ -2942,6 +2865,7 @@ REL_COLOURS = {"higher": "#2E9E6B", "moderate": "#E8A23A", "low": "#C62828"}
 
 def _about_performance(A, act):
     import altair as alt
+    import pandas as pd
     import plotly.graph_objects as go
     st.markdown('<div class="care-chip">' + svg_icon("alert", 16) + '<span><b>Read with care.</b> Research decision '
                 f'support. {term("HER2")} is the least reliable output; confirm with {term("IHC")}.</span></div>',
@@ -3177,8 +3101,13 @@ def _about_heatmaps(A):
                       'This checks the arithmetic, not whether the model is right.</p></div>')
         st.markdown(f'<div class="test-grid">{cards}</div>', unsafe_allow_html=True)
 
+def _go_to_page(page):
+    """Button callback: switch page before the script runs, so one click is one rerun (no st.rerun())."""
+    st.session_state["page"] = page
+
 def main_portal():
     import cv2
+    import pandas as pd
     import plotly.express as px
     import plotly.graph_objects as go
     inject_theme_css("main")
@@ -3216,10 +3145,8 @@ def main_portal():
             *([("Admin", "Admin", ":material/admin_panel_settings:")] if user_is_admin else []),
         ]:
             is_active = st.session_state["page"] == pg_key
-            if st.button(pg_name, key=f"nav_{pg_key}", icon=icon, use_container_width=True,
-                         type="primary" if is_active else "secondary"):
-                st.session_state["page"] = pg_key
-                st.rerun()
+            st.button(pg_name, key=f"nav_{pg_key}", icon=icon, use_container_width=True,
+                      type="primary" if is_active else "secondary", on_click=_go_to_page, args=(pg_key,))
 
         st.markdown("---")
         if model is not None:
@@ -3275,10 +3202,8 @@ def main_portal():
                 st.markdown(f'<div class="step-card"><div class="step-top"><span class="step-num">{num}</span>'
                             f'<span class="step-icon">{svg_icon(ic)}</span><span class="step-title">{title}</span>'
                             f'</div><div class="step-text">{text}</div></div>', unsafe_allow_html=True)
-                if st.button(f"Open {target}", key=f"step_{num}", icon=":material/arrow_forward:",
-                             use_container_width=True):
-                    st.session_state["page"] = target
-                    st.rerun()
+                st.button(f"Open {target}", key=f"step_{num}", icon=":material/arrow_forward:",
+                          use_container_width=True, on_click=_go_to_page, args=(target,))
         st.markdown('<div style="height:14px"></div><div class="page-banner"><div class="page-header">Institutional Case History</div>'
                     '<div class="page-sub">Overview of analysed cases and saved reports.</div></div>',
                     unsafe_allow_html=True)
@@ -3558,10 +3483,8 @@ def main_portal():
         if saved_id:
             st.markdown(f'<div class="next-ready">{svg_icon("check", 20)}<span>Clinical data saved for '
                         f'{html.escape(str(saved_id))}. Step 2 is ready.</span></div>', unsafe_allow_html=True)
-            if st.button("Continue to Slide Diagnosis", key="pd_next", icon=":material/arrow_forward:",
-                         width="stretch"):
-                st.session_state["page"] = "Slide Diagnosis"
-                st.rerun()
+            st.button("Continue to Slide Diagnosis", key="pd_next", icon=":material/arrow_forward:",
+                      width="stretch", on_click=_go_to_page, args=("Slide Diagnosis",))
 
     # ── SLIDE DIAGNOSIS ──
     elif pg == "Slide Diagnosis":
@@ -3618,13 +3541,8 @@ def main_portal():
                         feats            = extract_features(model, patches)
                         res              = run_inference(model, feats, clin, stats)
                         contributions    = compute_input_contributions(model, feats, res)   # None on error
-                        if MODEL_BACKBONE == "vit":
-                            top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
-                                                                   res["attn"], res["subtype_idx"])
-                        else:
-                            top, cams    = gradcam_patches(model, patches, feats, res["clin_t"],
-                                                           res["attn"], res["subtype_idx"])
-                            masks        = None
+                        top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
+                                                               res["attn"], res["subtype_idx"], feats=feats)
                         disp, scale      = slide["thumb"], slide["scale"]
                         attn_map, heatmap, gallery = build_explanations(
                             disp, scale, patches, res["attn"], top, cams, masks)
@@ -3973,10 +3891,13 @@ def main_portal():
             with b1:
                 if style == "simple":
                     simple_key = ("simple", doc_name)
-                    if simple_key not in pdf_cache:
-                        pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
+                    def _simple_pdf():
+                        # Built on the first click (not when the page opens), then reused
+                        if simple_key not in pdf_cache:
+                            pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
+                        return pdf_cache[simple_key]
                     st.download_button(
-                        "Download PDF", data=pdf_cache[simple_key],
+                        "Download PDF", data=_simple_pdf,
                         file_name=f"UMMC_Report_{data.get('case_id', data['patient_id'])}_simple.pdf",
                         mime="application/pdf", type="primary", icon=":material/download:",
                         use_container_width=True, key="dl_simple")

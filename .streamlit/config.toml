@@ -16,3 +16,9 @@ backgroundColor = "#FCE8F0"
 secondaryBackgroundColor = "#FFFFFF"
 textColor = "#1E2A3A"
 borderColor = "#EBC6D6"
+
+[server]
+# No source-file watcher: after every run that imports new modules it re-checked every loaded
+# module path (torch, timm, pandas ...) and froze the server for 3-5 s on Windows. Restart
+# Streamlit after editing app.py.
+fileWatcherType = "none"

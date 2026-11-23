@@ -1,0 +1,56 @@
+# Report screenshots
+
+Taken 2026-11-21 from a sandbox copy of the app with a new, empty database. Every account (Test Clinician, Test Admin,
+New Staff) and every case (TEST-001, TEST-002) is fictional. Slides: public sample H&E images `9.jpg` (TEST-001) and
+`130.jpg` (TEST-002). Model: ViT-S/16 attention-MIL (real weights, real predictions). Browser: Chromium, 1600x900 at
+2x scale, light theme. PDF pages are rendered at 200 dpi.
+
+All results images show case **TEST-001**, except `results_summary_template.png`, which shows TEST-002. That second
+case was needed because the template appears only when Gemini is unavailable, so the sandbox's API key was blanked for it.
+
+| File | What it shows | Report section |
+|---|---|---|
+| login_page.png | Login screen, empty | Implementation (UI) |
+| login_error.png | Wrong-password message | Testing (authentication) |
+| change_password_page.png | Forced password change at first login | Implementation (security) |
+| home_page.png, home_page_2.png, home_page_3.png | Home as Clinician: workflow steps, case history summary, review priority, all cases | Implementation (UI) |
+| home_page_admin.png | Home as Admin (Admin item in the sidebar) | System Design (roles) |
+| sidebar_clinician.png | Sidebar only, Clinician | System Design (navigation) |
+| sidebar_admin.png | Sidebar only, Admin | System Design (roles) |
+| patient_data_page.png | Patient Data form with its default values (Patient ID is pre-filled with the next free ID) | Implementation (case entry) |
+| patient_data_filled.png | Form filled for TEST-001: age 57, tumour 30 mm, grade 2, 1 lymph node | Implementation (case entry) |
+| patient_data_validation_error.png | Save with a blank Patient ID: error message | Testing (input validation) |
+| image_upload_page.png | Upload area before a file is chosen | Implementation (slide upload) |
+| image_rejected.png | Plain background image refused: "No tissue detected" | Testing (input validation) |
+| analysis_running.png | Spinner while the model runs | Implementation |
+| results_overview.png, results_overview_2.png | Predicted subtype, ER/PR/HER2 with probabilities and reliability, flags, subtype probabilities, slide preview | Results / Implementation |
+| results_attention.png | Input slide, MIL attention map and Grad-CAM overview, with legends | Results (explainability) |
+| results_gradcam.png | Top-attention patches with Grad-CAM overlays | Results (explainability) |
+| results_attention_weights.png | Attention weight of every patch in the bag | Results (explainability) |
+| xai_page.png, xai_page_2.png, xai_page_3.png | Whole XAI Visualization page | Implementation |
+| results_shapley.png | Input contributions (exact Shapley values). **Cropped from the detailed PDF**: the app shows these in the PDF only, not on screen | Results (explainability) |
+| results_summary.png | AI Interpretation by Gemini (gemini-3.5-flash), with Patch description and Management context | Implementation (LLM report) |
+| results_summary_template.png | Fixed-template Interpretation used when Gemini is unavailable (TEST-002) | Testing (fallback) |
+| results_disclaimer.png | On-screen note under AI-written text (cropped) | Implementation (safety) |
+| medical_report_page.png, _2, _3 | Medical Report page, simple style, before the AI summary | Implementation |
+| medical_report_detailed.png, _2 | Medical Report page, detailed style with the AI summary | Implementation |
+| report_pdf_simple_page1.png, report_pdf_simple_page2.png | Downloaded simple PDF, TEST-001 | Implementation (reports) |
+| report_pdf_detailed_page1.png … page3.png | Downloaded detailed PDF, TEST-001. The general disclaimer is in the footer on page 3 | Implementation (reports) |
+| patient_history_page.png | Institutional Case History: totals, subtype chart, recent cases | Implementation (records) |
+| patient_history_table.png | All-cases table and the re-download selector | Implementation (records) |
+| admin_page.png | Admin page: counts and export buttons | System Design (admin) |
+| admin_export_csv.png | Export buttons area | Implementation (admin) |
+| admin_export_csv_rows.png | First rows of the exported cases CSV (selected columns) | Implementation (admin) |
+| admin_export_users_rows.png | Exported users CSV (no password hashes) | Implementation (admin) |
+| about_page.png, about_page_2.png | About the Model: How it works | System Design |
+| about_page_performance.png, _2, _3 | About: test-set AUC, backbone comparison, confusion matrix | Results / Evaluation |
+| about_page_heatmaps.png, _2, _3 | About: how to read the heatmaps, explanation checks | System Design / Evaluation |
+
+## Not captured
+
+| Requested | Why |
+|---|---|
+| image_upload_done.png | The app has no "uploaded, not yet analysed" state: analysis starts as soon as a file is chosen. The uploaded file and slide preview appear in results_overview.png and results_overview_2.png. |
+| case_history_detail.png | The app has no single-case view. Past cases are a table plus a re-download selector (patient_history_table.png). |
+| admin_users_page.png | The Admin page has no user list on screen; users are only exported as CSV (admin_export_users_rows.png). |
+| logout_confirmation.png | Log Out has no confirmation; it goes straight back to the login screen. |
