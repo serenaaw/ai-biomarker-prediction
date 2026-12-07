@@ -1,5 +1,5 @@
 {
- "generated": "2026-12-07 16:29",
+ "generated": "2026-12-07 17:16",
  "split": "test",
  "threshold": 0.5,
  "dataset": {
@@ -233,7 +233,7 @@
      "auc": 0.7031147686793808
     }
    },
-   "source": "results/../new_model_staging/vit_no_ki67_test_predictions.npz (recomputed)",
+   "source": "results/vit_no_ki67_test_predictions.npz (recomputed)",
    "n": 159,
    "detail": {
     "bootstrap": {

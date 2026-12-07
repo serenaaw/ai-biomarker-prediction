@@ -15,8 +15,8 @@ def validation_note():
     p = ACTIVE_PERFORMANCE
     if not p:
         return "Test-set performance: not available (results/about_numbers.json missing)."
-    return (f"Test-set performance ({BACKBONE_NAME}): ER AUC {p['ER AUC']:.2f}, PR AUC {p['PR AUC']:.2f}, "
-            f"HER2 AUC {p['HER2 AUC']:.2f}, subtype accuracy {p['subtype accuracy']:g}% (AUC {p['subtype AUC']:.2f}).")
+    return (f"Test-set performance ({BACKBONE_NAME}): ER AUC {p['ER AUC']:.3f}, PR AUC {p['PR AUC']:.3f}, "
+            f"HER2 AUC {p['HER2 AUC']:.3f}, subtype accuracy {p['subtype accuracy']:g}% (AUC {p['subtype AUC']:.3f}).")
 
 def subtype_tie_flag(subtype_probs):
     """Flag text if the subtype probabilities are too low or too close to call, else None."""

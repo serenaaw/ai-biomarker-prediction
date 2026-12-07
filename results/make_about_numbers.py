@@ -2,11 +2,13 @@
 reliability line, computed from saved files only. TEST split only (159 patients).
 
 Sources (all in this folder unless stated):
-  vit_test_predictions.npz, resnet50_test_predictions.npz   -> metrics recomputed from predictions
+  vit_no_ki67_test_predictions.npz (deployed 4-input ViT-S/16), resnet50_test_predictions.npz
+                                                            -> metrics recomputed from predictions
   resnet18_test_results.json                                -> ResNet-18 metrics (no npz saved; read as reported)
-  vit_test_results.json                                     -> cross-check for the ViT recomputation
+  vit_no_ki67_test_results.json                             -> cross-check for the ViT recomputation
   split_ids.json                                            -> split sizes; the npz length must equal the test split
-  ../04_gradcam_vit.ipynb (saved output)                    -> Grad-CAM deletion test
+  ../04_gradcam_vit.ipynb (saved output)                    -> Grad-CAM deletion test (earlier 5-input ViT)
+  (vit_test_predictions.npz / vit_test_results.json are the earlier 5-input ViT; kept, not used)
   ../qa/shap_library_check.txt                              -> Shapley vs shap-library check
   model code (torchvision / timm, no weights downloaded)    -> backbone parameter counts
 
@@ -23,9 +25,10 @@ from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.dirname(HERE)
 OUT  = os.path.join(HERE, "about_numbers.json")
-NPZ  = {"ViT-S/16": "vit_test_predictions.npz", "ResNet-50": "resnet50_test_predictions.npz",
+# ViT-S/16 = the deployed 4-input model (no Ki-67)
+NPZ  = {"ViT-S/16": "vit_no_ki67_test_predictions.npz", "ResNet-50": "resnet50_test_predictions.npz",
         "ResNet-18": "resnet18_test_predictions.npz"}
-JSON_RESULTS = {"ViT-S/16": "vit_test_results.json", "ResNet-18": "resnet18_test_results.json",
+JSON_RESULTS = {"ViT-S/16": "vit_no_ki67_test_results.json", "ResNet-18": "resnet18_test_results.json",
                 "ResNet-50": "resnet50_test_results.json"}
 TASKS = ("ER", "PR", "HER2")
 SUBTYPES = ["Luminal A", "Luminal B", "HER2(+)", "Triple Negative"]

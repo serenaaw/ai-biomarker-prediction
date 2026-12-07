@@ -88,8 +88,8 @@ def her2_caution():
     if not p:
         return "HER2 is the weakest task; treat its prediction as low confidence."
     if p["HER2 AUC"] <= min(p["ER AUC"], p["PR AUC"]):
-        return f"HER2 is the weakest task (AUC about {p['HER2 AUC']:.2f}); treat its prediction as low confidence."
-    return f"HER2 AUC is about {p['HER2 AUC']:.2f}; treat its prediction as low confidence."
+        return f"HER2 is the weakest task (AUC about {p['HER2 AUC']:.3f}); treat its prediction as low confidence."
+    return f"HER2 AUC is about {p['HER2 AUC']:.3f}; treat its prediction as low confidence."
 
 SUBTYPE_NOT_IMAGE_ONLY = ("Ki-67 is not used. Luminal A and Luminal B differ mainly by Ki-67, so they are the "
                           "pair most easily confused.")

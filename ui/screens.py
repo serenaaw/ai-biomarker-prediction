@@ -465,7 +465,8 @@ def _about_heatmaps(A):
             cards += (f'<div class="card"><h4>Deletion test ({dl["patients"]} test patients)</h4>'
                       f'<div class="test-num">{dl["gradcam_drop"]:.3f} vs {dl["random_drop"]:.3f}</div>'
                       f'<p>Probability drop when the Grad-CAM regions are masked, against random regions. Grad-CAM '
-                      f'had the larger effect in {dl["gradcam_wins"]} of {dl["patients"]} patients. The regions '
+                      f'had the larger effect in {dl["gradcam_wins"]} of {dl["patients"]} patients '
+                      '(measured on an earlier version of the model). The regions '
                       'matter to the model; that does not make them tumour.</p></div>')
         if sc:
             cards += (f'<div class="card"><h4>Input contributions vs the SHAP library: {sc["result"]}</h4>'
