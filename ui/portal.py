@@ -12,7 +12,8 @@ from db import (
     save_report_pdf, update_summary
 )
 from model import clinical_stats_or_error, load_model, wait_for_warm_up
-from preprocessing import extract_tissue_patches, load_slide, lymph_status, receptor_surrogate_subtype, SlideError
+from preprocessing import (extract_tissue_patches, load_slide, lymph_display, lymph_status, receptor_surrogate_subtype,
+                           SlideError)
 from inference import compute_input_contributions, extract_features, run_inference
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
@@ -144,6 +145,7 @@ def main_portal():
 
         if st.button("New Case", icon=":material/add_circle:", use_container_width=True):
             _clear_case_state()
+            st.session_state["page"] = "Patient Data"   # start the new case at step 1
             st.rerun()
 
         if st.button("Log Out", icon=":material/logout:", use_container_width=True):
@@ -331,6 +333,8 @@ def main_portal():
             disp = disp.rename(columns=display_cols)
             disp["Report"] = disp["has_report"].map({1: "PDF", 0: "—"})
             disp["Family Hx"] = disp["Family Hx"].map({1: "Yes", 0: "No"}).fillna("No")
+            if "Lymph Nodes" in disp:   # stored as "Unknown" when not entered; shown as in the PDF
+                disp["Lymph Nodes"] = disp["Lymph Nodes"].map(lymph_display)
             # Menopausal status / laterality are no longer collected: kept in the DB, not shown here
             disp = disp.drop(columns=["prediction_id", "has_report", "Menopausal", "Laterality"], errors="ignore")
             # Each probability next to its prediction; cases saved before they were recorded stay blank
@@ -620,7 +624,7 @@ def main_portal():
                 st.markdown(
                     f'<div class="heatmap-legend">'
                     f'Patient: <b>{html.escape(str(data["patient_id"]))}</b> &nbsp;|&nbsp; '
-                    f'Lymph Nodes: <b>{html.escape(str(data.get("lymph_nodes") or "Not provided"))}</b> &nbsp;|&nbsp; '
+                    f'Lymph Nodes: <b>{html.escape(lymph_display(data.get("lymph_nodes")))}</b> &nbsp;|&nbsp; '
                     f'BRCA family history: <b>{"Yes" if data.get("family_history") else "No"}</b>'
                     f'</div>',
                     unsafe_allow_html=True

@@ -46,6 +46,8 @@ PATHOLOGIST_CHECKLIST = {
 }
 PATHOLOGIST_CHECKLIST_REVIEWED = {"Luminal A"}   # add a subtype here once its text has been reviewed
 
+PDF_FOOTER = "Research prototype for clinician review. Not a medical device. Not a diagnosis."
+
 class _ReportPDF:
     """Shared layout for the simple and the detailed report (A4, Helvetica, Latin-1 text)."""
     M = 12
@@ -54,7 +56,14 @@ class _ReportPDF:
         from fpdf import FPDF, FontFace   # imported on first use (keeps start-up fast)
         self.compact = compact            # simple report: tighter spacing so it fits on one page
         self.M = 10 if compact else 12
-        self.pdf = pdf = FPDF(format="A4")
+
+        class _FooterPDF(FPDF):
+            def footer(self):             # every page, inside the bottom margin (below the text area)
+                self.set_y(-7)
+                self.set_font("Helvetica", "I", 7); self.set_text_color(*PDF_GREY)
+                self.cell(0, 4, PDF_FOOTER, align="C")
+                self.set_text_color(0, 0, 0)
+        self.pdf = pdf = _FooterPDF(format="A4")
         pdf.set_margins(self.M, self.M, self.M)
         pdf.set_auto_page_break(True, margin=self.M)
         pdf.add_page()

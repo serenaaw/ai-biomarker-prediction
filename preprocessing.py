@@ -36,6 +36,10 @@ def receptor_surrogate_subtype(er, pr, her2, ki67=None):
         return LUMINAL_UNDETERMINED
     return "Luminal B" if ki67 > 20 else "Luminal A"
 
+def lymph_display(status):
+    """Lymph-node status as shown on screen and in the PDF: "Not provided" when it was not entered."""
+    return "Not provided" if status in (None, "", "Unknown") or status != status else str(status)
+
 def lymph_status(n_nodes):
     if n_nodes is None:
         return "Unknown"

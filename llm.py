@@ -340,9 +340,20 @@ def _unknown_numbers(text, facts):
     allowed = set(_NUM_RE.findall(_facts_text(facts))) | {"1", "2", "3", "4", "5"}
     return sorted(set(_NUM_RE.findall(_NAME_NUMS_RE.sub(" ", text))) - allowed)
 
+# Specific drug names are not allowed in the AI text (drug CLASSES such as endocrine therapy are)
+BANNED_DRUG_NAMES = ("tamoxifen", "letrozole", "anastrozole", "exemestane", "fulvestrant", "trastuzumab", "pertuzumab",
+                     "paclitaxel", "docetaxel", "doxorubicin", "cyclophosphamide", "capecitabine", "olaparib",
+                     "pembrolizumab", "palbociclib", "ribociclib", "abemaciclib")
+_DRUG_RE = re.compile(r"\b(" + "|".join(BANNED_DRUG_NAMES) + r")\b", re.I)
+
+def _drug_names(text):
+    """Specific drug names found in `text` (whole word, case-insensitive), in order, no repeats."""
+    return list(dict.fromkeys(m.group(1).lower() for m in _DRUG_RE.finditer(text)))
+
 def _interpretation_problems(text, facts):
     """[(kind, explanation)] for an AI interpretation that breaks a rule; [] if it is acceptable.
-    Checks: the seven labelled parts in order, the fixed last sentence, and that every number is in the facts."""
+    Checks: the seven labelled parts in order, the fixed last sentence, every number is in the facts,
+    and no specific drug names."""
     problems = []
     if parse_interpretation(text, AI_LABELS) is None:
         problems.append(("format", "it must be exactly seven lines, each starting with one of these labels, in "
@@ -352,6 +363,9 @@ def _interpretation_problems(text, facts):
     unknown = _unknown_numbers(text, facts)
     if unknown:
         problems.append(("numbers", "it used numbers that are not in CASE FACTS: " + ", ".join(unknown)))
+    drugs = _drug_names(text)
+    if drugs:
+        problems.append(("drugs", "it named specific drugs (" + ", ".join(drugs) + "); name drug classes only"))
     return problems
 
 def _interpretation_prompt(facts, with_images=True):
