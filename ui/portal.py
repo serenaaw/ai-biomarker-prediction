@@ -75,6 +75,16 @@ def _go_to_page(page):
     """Button callback: switch page before the script runs, so one click is one rerun (no st.rerun())."""
     st.session_state["page"] = page
 
+def _clear_case_state():
+    """Reset the current case (used by "New Case" and by a successful Save Patient Data).
+    Login/user state and the page key are not touched."""
+    for k in ["data","run_key","clinical",
+              "ki67_saved","patient_id_saved",
+              "age_saved","tumour_saved","grade_saved","lymph_count_saved",
+              "menopausal_saved","lymph_saved","lateral_saved","fhx_saved"]:
+        st.session_state.pop(k, None)
+    st.session_state["uploader_key"] += 1
+
 def main_portal():
     import cv2
     import pandas as pd
@@ -133,12 +143,7 @@ def main_portal():
                         f'</div></div></div>', unsafe_allow_html=True)
 
         if st.button("New Case", icon=":material/add_circle:", use_container_width=True):
-            for k in ["data","run_key","clinical",
-                      "ki67_saved","patient_id_saved",
-                      "age_saved","tumour_saved","grade_saved","lymph_count_saved",
-                      "menopausal_saved","lymph_saved","lateral_saved","fhx_saved"]:
-                st.session_state.pop(k, None)
-            st.session_state["uploader_key"] += 1
+            _clear_case_state()
             st.rerun()
 
         if st.button("Log Out", icon=":material/logout:", use_container_width=True):
@@ -427,6 +432,7 @@ def main_portal():
             if patient_id_exists(patient_id):
                 st.error(f"Patient ID {patient_id} is already in use. Please enter a different, unique Patient ID.")
                 st.stop()
+            _clear_case_state()   # same reset as "New Case": no results from the previous patient survive
             st.session_state.update({
                 "clinical": {
                     "age": float(age), "tumour_size_mm": float(tumour_size),
@@ -654,7 +660,7 @@ def main_portal():
         st.markdown('<div class="page-banner"><div class="page-header">Explainability (XAI)</div>'
                     '<div class="page-sub">MIL attention and Grad-CAM show which regions the model '
                     'relied on.</div></div>', unsafe_allow_html=True)
-        render_flow(3)
+        render_flow(3 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
             data = st.session_state["data"]
@@ -771,7 +777,7 @@ def main_portal():
         st.markdown('<div class="page-banner"><div class="page-header">Medical Report</div>'
                     '<div class="page-sub">AI-assisted narrative and downloadable PDF for clinician '
                     'review.</div></div>', unsafe_allow_html=True)
-        render_flow(3)
+        render_flow(3 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
             data        = st.session_state["data"]
