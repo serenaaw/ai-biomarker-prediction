@@ -280,7 +280,7 @@ def main_portal():
                 st.markdown(
                     '<div class="recent-meta" style="line-height:1.6;">'
                     '<span style="color:#B91C1C;font-weight:600;">Red</span> = high-risk features entered by the clinician '
-                    '(node positive, tumour &gt; 50 mm, grade 3, Ki-67 &gt; 20%); '
+                    '(node positive, tumour &gt; 50 mm, grade 3; Ki-67 &gt; 20% on older cases only); '
                     '<span style="color:#B45309;font-weight:600;">amber</span> = model results to verify; '
                     'grey = workflow. This ranks cases for clinician review only. It is not a '
                     'treatment-urgency assessment; management is decided by the multidisciplinary team.'
@@ -319,7 +319,7 @@ def main_portal():
 
             display_cols = {
                 "patient_id":"Patient ID","age":"Age","tumour_size":"Tumour (mm)",
-                "hist_grade":"Grade","ki67":"Ki67(%)","menopausal":"Menopausal",
+                "hist_grade":"Grade","ki67":"Ki-67(%, older cases)","menopausal":"Menopausal",
                 "lymph_nodes":"Lymph Nodes","er_status":"ER","er_prob":"ER Prob.(%)",
                 "pr_status":"PR","pr_prob":"PR Prob.(%)",
                 "her2_status":"HER2","her2_prob":"HER2 Prob.(%)","molecular_subtype":"Subtype",
@@ -417,8 +417,7 @@ def main_portal():
                 if lymph_known:
                     hint("nodes", *NODES_RANGE)
 
-        # Ki-67 is no longer collected. It is still one of the model's clinical inputs, so it is
-        # always passed as "not provided" and imputed with the training-set mean (z = 0).
+        # Ki-67 is not collected and is not a model input. The DB column stays; new cases store NULL.
         ki67 = None
         if not lymph_known:
             st.info("Missing values are imputed with the training-set mean, as during training.")
@@ -632,16 +631,10 @@ def main_portal():
             with col_res:
                 render_subtype_bars(data)
                 render_subtype_reference(data["subtype"])   # flags are listed under the summary strip
-                k67 = data["ki67"]
-                k67_txt = "Not provided" if k67 is None else (
-                    f'{k67:g}%<span class="metric-unit" style="font-size:.85rem;"> '
-                    f'{"High" if k67 > 20 else "Borderline" if k67 >= 14 else "Low"}</span>')
                 st.markdown(
                     f'<div style="display:flex;gap:12px;">'
                     f'<div class="metric-card" style="flex:1;"><div class="metric-label">Tissue coverage</div>'
                     f'<div class="metric-value">{data["density"]}<span class="metric-unit">%</span></div></div>'
-                    f'<div class="metric-card" style="flex:1;"><div class="metric-label">Ki-67 (clinical input)</div>'
-                    f'<div class="metric-value">{k67_txt}</div></div>'
                     f'</div>',
                     unsafe_allow_html=True
                 )

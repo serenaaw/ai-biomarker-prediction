@@ -3,7 +3,8 @@ import numpy as np
 from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
-    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
+    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LUMINAL_UNDETERMINED,
+    MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
@@ -40,7 +41,8 @@ def clinical_consistency_flags(subtype, surrogate, ki67, hist_grade, er_c=None, 
     tie = subtype_tie_flag(subtype_probs)
     if tie:
         flags.append(tie)
-    if surrogate and surrogate != subtype:
+    luminal_ok = surrogate == LUMINAL_UNDETERMINED and subtype in ("Luminal A", "Luminal B")
+    if surrogate and surrogate != subtype and not luminal_ok:
         flags.append(f"The predicted subtype ({subtype}) disagrees with the subtype implied by the "
                      f"predicted receptor profile ({surrogate}).")
     if ki67 is not None and hist_grade:
@@ -197,8 +199,7 @@ def _clinical_values(d):
     return {"age":          f"{float(d['age']):g} years" if d.get("age") else None,
             "tumour_size":  f"{float(d['tumour_size']):g} mm" if d.get("tumour_size") else None,
             "hist_grade":   f"{int(d['hist_grade'])}" if d.get("hist_grade") else None,
-            "lymph_nodes":  ln if ln not in (None, "", "Unknown", "Not provided") else None,
-            "ki67_numeric": f"{float(d['ki67']):g}%" if d.get("ki67") is not None else None}
+            "lymph_nodes":  ln if ln not in (None, "", "Unknown", "Not provided") else None}
 
 def _receptor_agreement_sentence(subtype, er, pr, her2):
     """receptor_subtype_agreement() as a plain sentence."""
@@ -252,13 +253,12 @@ def report_facts(d):
         "inputs_with_little_effect": little,
         "inputs_not_provided": not_given,
         "receptors_versus_subtype": _receptor_agreement_sentence(subtype, d["er"], d["pr"], d["her2"]),
-        "subtype_implied_by_predicted_receptors_and_ki67": surrogate or "not assessable",
-        "ki67_and_subtype": ki67_subtype_note(subtype, d.get("ki67")),
+        "subtype_implied_by_predicted_receptors": surrogate or "not assessable",
     }
 
 # Section 3 of the reports: five labelled lines, written by Gemini or by the template below
 INTERP_LABELS = ("What was predicted", "How sure the model is", "Image alone versus this patient's inputs",
-                 "Clinical inputs that moved the prediction", "Agreement between receptors, Ki-67 and subtype")
+                 "Clinical inputs that moved the prediction", "Agreement between receptors and subtype")
 # The AI version adds two labelled parts after the five lines; the template never has them
 AI_EXTRA_LABELS = ("Patch description", "Management context")
 AI_LABELS = INTERP_LABELS + AI_EXTRA_LABELS
@@ -299,10 +299,13 @@ def template_interpretation(f):
             if f[key]:
                 parts.append(f"{lead}: {'; '.join(f[key])}.")
         l4 = " ".join(parts) + " These values show what the prediction relied on, not causation."
-    l5 = f["receptors_versus_subtype"] + " " + f["ki67_and_subtype"]
-    implied = f["subtype_implied_by_predicted_receptors_and_ki67"]
-    if implied not in ("not assessable", sub):
-        l5 += f" Together, the predicted receptors and Ki-67 would imply {implied}."
+    l5 = f["receptors_versus_subtype"]
+    implied = f["subtype_implied_by_predicted_receptors"]
+    if implied == LUMINAL_UNDETERMINED:
+        l5 += (" Together, the predicted receptors imply a Luminal subtype. Luminal A versus B is separated by "
+               "Ki-67, which this system does not use.")
+    elif implied not in ("not assessable", sub):
+        l5 += f" Together, the predicted receptors would imply {implied}."
     # No management context in the template, but it ends with the same fixed sentence as the AI text
     return "\n".join(f"{lbl}: {txt}" for lbl, txt in zip(INTERP_LABELS, (l1, l2, l3, l4, l5))) + "\n" + MDT_SENTENCE
 
@@ -362,7 +365,7 @@ def _interpretation_prompt(facts, with_images=True):
     else:
         seen = "- No images were sent with this request: you have not seen the slide or any patch."
         patch_line = f"{AI_EXTRA_LABELS[0]}: write exactly: {NO_IMAGES_PATCH_TEXT}"
-    return f"""You are writing the "Interpretation" section of a decision-support report for pathologists at Universiti Malaya Medical Centre (UMMC), Malaysia. A deep learning model ({BACKBONE_NAME}) analysed one breast cancer H&E slide image together with {N_CLIN_WORD} clinical inputs (age, tumour size, histological grade, lymph nodes, Ki-67).
+    return f"""You are writing the "Interpretation" section of a decision-support report for pathologists at Universiti Malaya Medical Centre (UMMC), Malaysia. A deep learning model ({BACKBONE_NAME}) analysed one breast cancer H&E slide image together with {N_CLIN_WORD} clinical inputs (age, tumour size, histological grade, lymph nodes).
 
 CASE FACTS (computed by the software; these are the ONLY facts and numbers you may use):
 {_facts_text(facts)}
@@ -378,7 +381,7 @@ Write exactly seven lines, in this order. Start each line with its label exactly
 {INTERP_LABELS[1]}: the overall_confidence and the margin in percentage points; say that the probabilities are raw model outputs.
 {INTERP_LABELS[2]}: compare image_alone with with_patient_inputs, quoting both numbers. If they are "not available", say that input contributions are not available.
 {INTERP_LABELS[3]}: which inputs pushed towards and which pushed away from the predicted subtype, with their points. Mention inputs_not_provided only if that list is not empty. Say that this shows reliance, not causation.
-{INTERP_LABELS[4]}: state receptors_versus_subtype and ki67_and_subtype as given; if subtype_implied_by_predicted_receptors_and_ki67 differs from the predicted subtype, say so.
+{INTERP_LABELS[4]}: state receptors_versus_subtype as given; if subtype_implied_by_predicted_receptors differs from the predicted subtype, say so (a predicted Luminal A or Luminal B agrees with {LUMINAL_UNDETERMINED}; Luminal A versus B is separated by Ki-67, which this system does not use).
 {patch_line}
 {AI_EXTRA_LABELS[1]}: a short, general management context for the predicted subtype: name drug classes or approaches only, with no doses, no regimens and no patient-specific advice. End this line with exactly this sentence: "{MDT_SENTENCE}"
 

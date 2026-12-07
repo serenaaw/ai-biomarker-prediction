@@ -116,7 +116,7 @@ class _ReportPDF:
     # ── 1. Header, patient and case details ──
     def case_details(self, d, clinician):
         self.heading("Case and patient details")
-        ki67, grade, fh = d.get("ki67"), d.get("hist_grade"), d.get("family_history")
+        grade, fh = d.get("hist_grade"), d.get("family_history")
         dens = d.get("density")
         fields = [
             ("Case ID", d.get("case_id") or d.get("file") or "N/A"), ("Patient ID", d.get("patient_id") or "N/A"),
@@ -125,8 +125,6 @@ class _ReportPDF:
             ("Tumour size", f"{int(d['tumour_size'])} mm" if d.get("tumour_size") else "Not provided"),
             ("Histological grade", {1: "Grade 1 (well diff.)", 2: "Grade 2 (moderately diff.)",
                                     3: "Grade 3 (poorly diff.)"}.get(grade, str(grade)) if grade else "Not provided"),
-            ("Ki-67", "Not provided" if ki67 is None else
-                      f"{ki67:g}% ({'high' if ki67 > 20 else 'borderline' if ki67 >= 14 else 'low'})"),
             ("Lymph nodes", d.get("lymph_nodes") if d.get("lymph_nodes") not in (None, "", "Unknown") else "Not provided"),
             ("BRCA family history", "Not recorded" if fh is None else ("Yes" if fh else "No")),
             ("Slide file", d.get("file") or "N/A"),
@@ -298,7 +296,7 @@ class _ReportPDF:
                     row.cell(task); row.cell(f"{100 * m[task]['acc']:.1f}%")
                     row.cell(f"{m[task]['f1_macro']:.3f}"); row.cell(f"{m[task]['auc']:.3f}")
             self.pdf.ln(1)
-        notes = [her2_caution() + " Confirm HER2 with IHC (ISH if 2+).", "Ki-67: " + SUBTYPE_NOT_IMAGE_ONLY]
+        notes = [her2_caution() + " Confirm HER2 with IHC (ISH if 2+).", SUBTYPE_NOT_IMAGE_ONLY]
         if not compact:   # the simple report already states the probability note and has no heatmaps
             notes += [PROBABILITY_NOTE, "Heatmaps show where the model looked; they are not tumour boundaries."]
         self.bullets(notes, size=8.5 if compact else 8.8, h=3.9 if compact else 4.1)

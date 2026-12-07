@@ -48,7 +48,7 @@ def run_inference(model, feats, clin, stats):
     }
 
 # ── Input contributions (exact Shapley values over the clinical inputs) ──────────
-# Players: the 5 clinical inputs. An absent input is set to its training mean (z = 0 after
+# Players: the 4 clinical inputs. An absent input is set to its training mean (z = 0 after
 # normalisation). The pooled image embedding is kept fixed in every coalition, because there is
 # no valid "no image" reference (a mean patch embedding is not one). The image is reported
 # separately as the probability it gives with all clinical inputs at the training average.
@@ -61,7 +61,7 @@ def _heads_from_embedding(model, emb, clin):
 
 @torch.no_grad()
 def _coalition_probs(model, patient_embedding, clinical_vec):
-    """Class probabilities for all 2^5 coalitions in one batch. Row m keeps clinical input j
+    """Class probabilities for all 2^4 coalitions in one batch. Row m keeps clinical input j
     when bit j of m is set; the others are 0 (= training mean). Row 0 = reference, last row = full."""
     n = NUM_CLINICAL_FEATURES
     masks = torch.tensor([[(m >> j) & 1 for j in range(n)] for m in range(2 ** n)], dtype=torch.float32)
@@ -72,7 +72,7 @@ def _coalition_probs(model, patient_embedding, clinical_vec):
 def clinical_contributions(model, patient_embedding, clinical_vec, class_idx, task="subtype", probs=None):
     """Exact Shapley value of each clinical input for one class, in percentage points.
     Returns {feature: delta}; the values sum to (full prob - reference prob), where reference =
-    same image with all 5 clinical inputs at the training mean. Inputs that were not provided
+    same image with all 4 clinical inputs at the training mean. Inputs that were not provided
     are already at the mean, so they get exactly 0."""
     if probs is None:
         probs = _coalition_probs(model, patient_embedding, clinical_vec)
@@ -86,7 +86,7 @@ def clinical_contributions(model, patient_embedding, clinical_vec, class_idx, ta
     return out
 
 def compute_input_contributions(model, feats, res):
-    """Contributions for the predicted subtype and for ER/PR/HER2 (same 32-row batch, so cheap).
+    """Contributions for the predicted subtype and for ER/PR/HER2 (same 16-row batch, so cheap).
     Returns None on any error, so a failure here never blocks the results or the report."""
     try:
         attn = torch.as_tensor(np.asarray(res["attn"]), dtype=torch.float32).reshape(1, -1)

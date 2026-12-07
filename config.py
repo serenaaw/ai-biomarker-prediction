@@ -1,13 +1,15 @@
 import os, json, logging
 
 # ── Constants ──────────────────────────────────────────────────────────────────
-# FIX 1: Must match 02_train_unfreeze_4_1.ipynb exactly — 5 clinical features only
+# Must match the training notebook exactly: 4 clinical features (Ki-67 is not used)
 # (old app.py had 7 features including HER2_expression and luminal_b_signal — those
 #  were from a leaked-label model and caused a shape mismatch on model load)
-CLINICAL_FEATURES     = ["age", "tumour_size", "hist_grade", "lymph_nodes", "ki67_numeric"]
-NUM_CLINICAL_FEATURES = 5
+CLINICAL_FEATURES     = ["age", "tumour_size", "hist_grade", "lymph_nodes"]
+NUM_CLINICAL_FEATURES = 4
 CLINICAL_EMBED_DIM    = 64
 SUBTYPE_LABELS        = {0: "Luminal A", 1: "Luminal B", 2: "HER2(+)", 3: "Triple Negative"}
+# Subtype implied by ER+/PR+ with HER2-: Luminal A vs B needs Ki-67, which this system does not use
+LUMINAL_UNDETERMINED  = "Luminal (A/B undetermined)"
 SUBTYPE_COLOURS       = {"Luminal A": "#60A5FA", "Luminal B": "#A78BFA",
                          "HER2(+)": "#FBBF24", "Triple Negative": "#F472B6"}   # UI only (fills)
 SUBTYPE_TEXT          = {"Luminal A": "#1D4ED8", "Luminal B": "#6D28D9",
@@ -89,8 +91,8 @@ def her2_caution():
         return f"HER2 is the weakest task (AUC about {p['HER2 AUC']:.2f}); treat its prediction as low confidence."
     return f"HER2 AUC is about {p['HER2 AUC']:.2f}; treat its prediction as low confidence."
 
-SUBTYPE_NOT_IMAGE_ONLY = ("Subtype labels are derived from ER, PR, HER2 and Ki-67, and Ki-67 is also a model "
-                          "input, so subtype performance is not image-only.")
+SUBTYPE_NOT_IMAGE_ONLY = ("Ki-67 is not used. Luminal A and Luminal B differ mainly by Ki-67, so they are the "
+                          "pair most easily confused.")
 
 # Fixed subtype reference text (written here, never by Gemini). Shown in the detailed PDF and on screen.
 SUBTYPE_REFERENCE = {
@@ -113,15 +115,15 @@ SUBTYPE_REFERENCE = {
 }
 SUBTYPE_CONFIRM_LINE = "Confirmation requires ER, PR and HER2 by IHC (ISH if HER2 is 2+)."
 
-# Input contributions (exact Shapley values over the 5 clinical inputs; image evidence held fixed)
+# Input contributions (exact Shapley values over the 4 clinical inputs; image evidence held fixed)
 CLINICAL_DISPLAY = {"age": "Age", "tumour_size": "Tumour size", "hist_grade": "Histological grade",
-                    "lymph_nodes": "Lymph nodes", "ki67_numeric": "Ki-67"}
+                    "lymph_nodes": "Lymph nodes"}
 CONTRIB_TASKS    = ("subtype", "ER", "PR", "HER2")
 # Number of clinical inputs in words, read from the config (never typed into text)
 N_CLIN_WORD = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}.get(
     len(CLINICAL_FEATURES), str(len(CLINICAL_FEATURES)))
 CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical features (age, tumour size, grade, lymph "
-                    "nodes, Ki-67), given the patient's own image, which is held fixed. Each value is the "
+                    "nodes), given the patient's own image, which is held fixed. Each value is the "
                     f"change in predicted-class probability compared with all {N_CLIN_WORD} at the training average. "
                     "Shows reliance, not causation.")
 

@@ -153,7 +153,7 @@ def simple_report_sections(data):
     sections += [
         ("Interpretation", [f"{lbl}: {txt}" for lbl, txt in parse_interpretation(template_interpretation(facts))]),
         ("Recommended confirmation", list(CONFIRMATION_ITEMS)),
-        ("Model performance and limitations", [validation_note(), her2_caution(), "Ki-67: " + SUBTYPE_NOT_IMAGE_ONLY,
+        ("Model performance and limitations", [validation_note(), her2_caution(), SUBTYPE_NOT_IMAGE_ONLY,
                                                PROBABILITY_NOTE]),
     ]
     return sections

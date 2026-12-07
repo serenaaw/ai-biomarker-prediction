@@ -3,7 +3,7 @@ import numpy as np
 from PIL import Image
 import torch
 from config import (
-    CLINICAL_FEATURES, DISPLAY_MAX_W, MAX_DECODE_PIXELS, MAX_PATCHES, NO_TISSUE_MSG, PATCH_SIZE, TILE_MIN_TILES,
+    CLINICAL_FEATURES, DISPLAY_MAX_W, LUMINAL_UNDETERMINED, MAX_DECODE_PIXELS, MAX_PATCHES, NO_TISSUE_MSG, PATCH_SIZE, TILE_MIN_TILES,
     TILE_REFUSE_BELOW, TILE_SAT_THRESHOLD, TILE_TISSUE_FRAC, TILE_TISSUE_FRAC_RELAXED, TOO_LITTLE_TISSUE_MSG
 )
 from model import VIT_MEAN, VIT_STD
@@ -33,7 +33,7 @@ def receptor_surrogate_subtype(er, pr, her2, ki67=None):
     if er != "Positive" and pr != "Positive":
         return "Triple Negative"
     if ki67 is None:
-        return "Luminal (A/B undetermined — Ki-67 not provided)"
+        return LUMINAL_UNDETERMINED
     return "Luminal B" if ki67 > 20 else "Luminal A"
 
 def lymph_status(n_nodes):
@@ -41,12 +41,10 @@ def lymph_status(n_nodes):
         return "Unknown"
     return "N0" if n_nodes == 0 else "N+(1-2)" if n_nodes <= 2 else "N+(>2)"
 
-# FIX 2: Simplified to 5-feature clinical tensor — removes HER2_expression and
-# luminal_b_signal which belonged to the old leaked-label model.
-# Also removes the luminal_b_signal parameter (no longer a 2-pass approach).
+# 4-feature clinical tensor (age, tumour size, grade, lymph nodes). Ki-67 is not a model input.
 def build_clinical_tensor(clin, stats):
-    """Build the 5-d z-scored clinical vector exactly as 02_train_unfreeze_4_1.ipynb did.
-    Units follow the training data: tumour size in cm, Ki-67 as a fraction (0-1),
+    """Build the 4-d z-scored clinical vector exactly as in training.
+    Units follow the training data: tumour size in cm,
     lymph nodes as the number of metastatic nodes. Unknown values are imputed
     with the training mean (z = 0)."""
     raw = {
@@ -54,7 +52,6 @@ def build_clinical_tensor(clin, stats):
         "tumour_size":  clin["tumour_size_mm"] / 10.0 if clin.get("tumour_size_mm") is not None else None,
         "hist_grade":   clin.get("hist_grade"),
         "lymph_nodes":  clin.get("lymph_nodes"),
-        "ki67_numeric": clin["ki67"] / 100.0 if clin.get("ki67") is not None else None,
     }
     vec = []
     for k in CLINICAL_FEATURES:
