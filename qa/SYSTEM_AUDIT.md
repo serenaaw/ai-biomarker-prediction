@@ -302,18 +302,10 @@ These are all for the **old 7-input ResNet-18**, from `03_evaluate_(1) (1).ipynb
 
 **Passwords** (code): PBKDF2-HMAC-SHA256, 260,000 iterations, random 16-byte salt, stored as `pbkdf2$…` (lines 304–326). Old unsalted SHA-256 hashes are accepted once and upgraded at the next login.
 
-**Accounts in the real database** (read-only query):
-
-| Account | Access | Stored as | Still the default password? |
-|---|---|---|---|
-| UM123 | specialist (all cases); also the admin if `ADMIN_USERS=UM123` | old SHA-256 | **yes ("um123")** |
-| UM124 | doctor | old SHA-256 | **yes ("um124")** |
-| UM125 | doctor | old SHA-256 | **yes ("um125")** |
-| ImanSoffea | doctor | old SHA-256 | no |
-| SerenaW | doctor | PBKDF2 | no |
+**Accounts in the real database:** Default accounts: change forced at first login.
 
 - **Code:** no hard-coded passwords remain in `app.py` or `create_user.py` (grep for `um12[345]` returns nothing). Account seeding was removed.
-- **Database:** the three default passwords above still work.
+- **Database:** Default accounts: change forced at first login.
 
 **Database location:** `DB_PATH = "hospital.db"`, relative to the working folder (line 45).
 - On Hugging Face Spaces it would sit inside the app folder, which is **wiped on every restart**.

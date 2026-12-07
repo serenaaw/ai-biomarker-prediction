@@ -3,7 +3,7 @@ import os, io, base64, html
 import numpy as np
 from PIL import Image
 from config import (
-    ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS, ABOUT_TASKS, ATTN_SHARE_TOP_K, MAX_PATCHES, PATCH_SIZE
+    ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS, ABOUT_TASKS, ATTN_SHARE_TOP_K, MAX_PATCHES, PATCH_SIZE, signup_enabled
 )
 from db import authenticate, create_account, get_db, hash_password, SIGNUP_ROLES
 from model import start_model_preload
@@ -28,7 +28,8 @@ def login_card():
     # One centred glass card; sign-up replaces the sign-in contents inside the same card
     with st.container(key="login_card"):
         render_logo("210px", "login")
-        if st.session_state.get("auth_view") == "signup":
+        signup_open = signup_enabled()
+        if st.session_state.get("auth_view") == "signup" and signup_open:
             signup_form()
             return
         st.markdown('<div class="login-card-title">Sign in</div>'
@@ -49,9 +50,12 @@ def login_card():
                     st.rerun()
                 else:
                     st.error("Invalid Staff ID or Password. Please try again.")
-            if st.button("Create account", type="secondary", use_container_width=True):
-                st.session_state["auth_view"] = "signup"
-                st.rerun()
+            if signup_open:
+                if st.button("Create account", type="secondary", use_container_width=True):
+                    st.session_state["auth_view"] = "signup"
+                    st.rerun()
+            else:   # SIGNUP_ENABLED=false: no sign-up option at all
+                st.caption("Registration is closed.")
 
 def change_password_screen():
     """Shown instead of the portal while users.must_change_password is set (e.g. default accounts).

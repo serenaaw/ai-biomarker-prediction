@@ -24,6 +24,8 @@ results/*.npz
 
 # Model checkpoints (large binaries)
 *.pth
+# the deployed 4-input checkpoint is the only tracked .pth
+!/best_mil_vit_model.pth
 
 # Local backups and old app copies
 backups/

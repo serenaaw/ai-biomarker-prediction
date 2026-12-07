@@ -103,6 +103,12 @@ def init_db():
     # No default accounts are seeded: create accounts with create_user.py or the sign-up form.
     if added_full_name:   # one-off: copy the stored name as-is
         conn.execute("UPDATE users SET full_name = name WHERE full_name IS NULL")
+    # Accounts still on the old unsalted SHA-256 hash (e.g. old default accounts) must choose a new password at
+    # their next login. The password itself is not changed and no account is deleted.
+    legacy = [r[0] for r in conn.execute("SELECT id, password, must_change_password FROM users")
+              if re.fullmatch(r"[0-9a-f]{64}", r[1] or "") and not r[2]]
+    if legacy:
+        conn.executemany("UPDATE users SET must_change_password=1 WHERE id=?", [(i,) for i in legacy])
     conn.commit()
     conn.close()
 

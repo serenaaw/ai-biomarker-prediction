@@ -14,6 +14,11 @@ def get_setting(name, default=None):
         value = None
     return default if value is None else str(value)
 
+def signup_enabled():
+    """SIGNUP_ENABLED setting (environment, then st.secrets). Default true: registration stays open unless the
+    value is explicitly false / 0 / no / off. Read on every call, so a change applies on the next rerun."""
+    return str(get_setting("SIGNUP_ENABLED", "true")).strip().lower() not in ("false", "0", "no", "off")
+
 # ── Constants ──────────────────────────────────────────────────────────────────
 # Must match the training notebook exactly: 4 clinical features (Ki-67 is not used)
 # (old app.py had 7 features including HER2_expression and luminal_b_signal — those
