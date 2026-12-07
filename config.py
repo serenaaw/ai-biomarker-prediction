@@ -142,7 +142,7 @@ CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical featur
                     "Shows reliance, not causation.")
 
 # Bump when the summary prompt changes: cached summaries from older versions are regenerated
-SUMMARY_PROMPT_VERSION = 8   # v3 contributions; v4 coverage/Ki-67/no-restating; v5 staging ban; v6 two-sentence
+SUMMARY_PROMPT_VERSION = 9   # v9 report-richer: Gemini writes only Narrative + Patch description; v3 contributions; v4 coverage/Ki-67/no-restating; v5 staging ban; v6 two-sentence
                              # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
                              # v8 Gemini also sees the top 3 attention patches and adds a patch description
                              # and a general management context (word filter removed)

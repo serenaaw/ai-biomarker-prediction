@@ -959,10 +959,12 @@ def main_portal():
                     body += (f'<p style="font-size:.8rem;color:#6B4100;background:#FDF0D9;border:1px solid #F1CE8E;'
                              f'border-radius:8px;padding:6px 10px;"><b>Note:</b> {html.escape(disclaimer)}</p>')
                 st.markdown(f'<div class="report-preview">{meta}{body}'
-                            f'<h4>ALSO IN THE PDF</h4><p>Summary box with reliability labels, the top-attention '
-                            f'patches with Grad-CAM (areas the model relied on, not tumour boundaries), the '
-                            f'pathologist review checklist, input contributions, recommended confirmation and '
-                            f'test-set performance.</p></div>', unsafe_allow_html=True)
+                            f'<h4>ALSO IN THE PDF</h4><p>Report status, the provisional AI-assisted impression, the '
+                            f'summary table with reliability labels, the confirmation and work-up checklist, '
+                            f'management considerations for the MDT, follow-up, the top-attention patches with '
+                            f'Grad-CAM (areas the model relied on, not tumour boundaries), the pathologist review '
+                            f'checklist, input contributions, test-set performance and the sign-off block.</p></div>',
+                            unsafe_allow_html=True)
                 render_subtype_reference(display_sub)
             else:
                 st.markdown('<div class="custom-info"><strong>No AI summary yet</strong><br>Click '

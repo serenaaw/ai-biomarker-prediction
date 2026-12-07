@@ -8,7 +8,10 @@ from llm import (
     clinical_consistency_flags, marker_status, overall_confidence, parse_interpretation, PROBABILITY_NOTE,
     report_facts, template_interpretation, validation_note
 )
-from pdf_report import _report_flags, _ReportPDF, CONFIRMATION_ITEMS
+from pdf_report import _report_flags, create_simple_report, MANAGEMENT_LABEL, NO_ORDERS_NOTE, REPORT_STATUS, workup_rows
+from llm import (discordance, high_risk_features, needs_reliability_explainer, nodes_line, provisional_impression,
+                 PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, size_band_line)
+from report_content import SUBTYPE_CONTENT
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 @st.cache_data
@@ -147,28 +150,35 @@ def simple_report_sections(data):
     summary = [f"Predicted subtype: {facts['predicted_subtype']}; runner-up {facts['runner_up_subtype']}.",
                *[f"{m}: {r['result']} ({r['probability']}), reliability {r['reliability']}." for m, r in rp.items()],
                conf_line]
-    sections = [("Summary", summary)]
+    content = SUBTYPE_CONTENT.get(data["subtype"], {})
+    sections = [("Report status", [REPORT_STATUS.replace("Report status: ", "")]),
+                (PROVISIONAL_LABEL, provisional_impression(data)),
+                ("Summary", summary)]
     flags = _report_flags(data)
     if flags:
         sections.append(("Flags to review", flags))
+    patient = [x for x in (size_band_line(data.get("tumour_size")), nodes_line(data.get("lymph_nodes"))) if x]
+    hr = high_risk_features(data)
+    if hr:
+        patient.append("High-risk features present: " + "; ".join(hr) + ".")
+    if needs_reliability_explainer(data):
+        patient.append(RELIABILITY_EXPLAINER)
     sections += [
-        ("Interpretation", [f"{lbl}: {txt}" for lbl, txt in parse_interpretation(template_interpretation(facts))]),
-        ("Recommended confirmation", list(CONFIRMATION_ITEMS)),
-        ("Model performance and limitations", [validation_note(), her2_caution(), SUBTYPE_NOT_IMAGE_ONLY,
-                                               PROBABILITY_NOTE]),
+        ("Interpretation", [f"{lbl}: {txt}" for lbl, txt in parse_interpretation(template_interpretation(facts))]
+         + patient),
+    ]
+    dis = discordance(data)
+    if dis:
+        sections.append(("Discordance / uncertainty", dis["reasons"] + [dis["text"]]))
+    sections += [
+        ("Recommended confirmation and work-up", [f"{item}: {why} [ ] pending" for item, why in workup_rows(data)]),
+        ("Management considerations for the MDT", [MANAGEMENT_LABEL] + content.get("management_considerations", [])
+         + [NO_ORDERS_NOTE]),
+        ("Follow-up", content.get("follow_up", [])),
     ]
     return sections
 
 def create_simple_pdf_report(data, clinician):
-    """One-page A4 'simple' report: the detailed report's sections 1, 2, 3 (fixed template, no LLM
-    text), 7, 8 and 9. Heatmaps, the checklist and the contributions table are in the detailed report."""
-    r = _ReportPDF("Simple report", compact=True)
-    r.case_details(data, clinician)
-    r.summary_box(data, _report_flags(data))
-    r.interpretation(parse_interpretation(template_interpretation(report_facts(data))),
-                     "fixed template (no AI text in the simple report)")
-    r.confirmation()
-    r.performance(compact=True)
-    r.signoff("Heatmaps, the pathologist review checklist and the input contributions table are in the "
-              "detailed report.")
-    return r.output()
+    """Simple report (2 pages at most): sections 1-7 and the sign-off, fixed text only (no LLM text).
+    Heatmaps, the pathologist checklist, contributions and performance are in the detailed report."""
+    return create_simple_report(data, clinician)

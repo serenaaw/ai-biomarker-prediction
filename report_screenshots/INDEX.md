@@ -54,3 +54,15 @@ case was needed because the template appears only when Gemini is unavailable, so
 | case_history_detail.png | The app has no single-case view. Past cases are a table plus a re-download selector (patient_history_table.png). |
 | admin_users_page.png | The Admin page has no user list on screen; users are only exported as CSV (admin_export_users_rows.png). |
 | logout_confirmation.png | Log Out has no confirmation; it goes straight back to the login screen. |
+
+## Richer PDF reports (2026-12-07)
+
+Rendered at 150 dpi from PDFs built by the app's own code (4-input ViT-S/16), for two fictional cases. The AI
+narrative in the detailed reports is a fixed placeholder text (no API call); everything else is the app's output.
+
+| File | What it shows |
+|---|---|
+| report_richer_triple_negative_detailed_page1-4.png | Detailed report, TEST-TN-001 (Triple Negative, slide 130.jpg, age 45, grade 3, N+(>2)): low overall confidence, so the discordance box is shown; BRCA and staging work-up rows added |
+| report_richer_triple_negative_simple_page1-2.png | Simple report for the same case |
+| report_richer_luminal_detailed_page1-4.png | Detailed report, TEST-LUM-001 (Luminal A, slide 9.jpg, age 57, grade 2, N+(1-2)): no discordance; reliability note (PR high probability, reliability low); staging row added |
+| report_richer_luminal_simple_page1-2.png | Simple report for the same case |

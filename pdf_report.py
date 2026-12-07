@@ -6,47 +6,51 @@ from config import (
 )
 from preprocessing import receptor_surrogate_subtype
 from llm import (
-    _clinical_values, _ranked_subtypes, AI_EXTRA_LABELS, AI_LABELS, AI_PATCH_DISCLAIMER, AI_PATCHES_FOR_GEMINI,
-    AI_TEXT_ONLY_DISCLAIMER, attention_share_note, clinical_consistency_flags, marker_reliability, marker_status,
-    overall_confidence, OVERALL_CONFIDENCE_RULE, parse_interpretation, PROBABILITY_NOTE, RELIABILITY_RULE,
-    report_facts, template_interpretation, TEXT_ONLY_SOURCE_NOTE, validation_note
+    _clinical_values, _ranked_subtypes, AI_EXTRA_LABELS, AI_LABELS, AI_PATCH_DISCLAIMER, AI_PATCHES_FOR_GEMINI, MDT_SENTENCE,
+    AI_TEXT_ONLY_DISCLAIMER, attention_share_note, clinical_consistency_flags, conditional_workup, discordance,
+    high_risk_features, marker_reliability, marker_status, needs_reliability_explainer, nodes_line,
+    overall_confidence, OVERALL_CONFIDENCE_RULE, parse_interpretation, PROBABILITY_NOTE, provisional_impression,
+    PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, RELIABILITY_RULE, report_facts, size_band_line, template_interpretation,
+    TEXT_ONLY_SOURCE_NOTE, validation_note
 )
+from report_content import SUBTYPE_CONTENT
 
 # ── PDF ────────────────────────────────────────────────────────────────────────
 PDF_NAVY, PDF_GREY, PDF_LIGHT = (31, 56, 100), (90, 90, 90), (232, 238, 247)
 REPORT_DISCLAIMER = ("AI-assisted preliminary diagnostic support only. All findings require confirmation by IHC "
                      "and verification by a qualified pathologist.")
-CONFIRMATION_ITEMS = ("ER and PR by immunohistochemistry (IHC).",
-                      "HER2 by IHC, with in situ hybridisation (ISH) if IHC is equivocal (2+).",
-                      "Ki-67 scoring.",
-                      "Management is decided by the multidisciplinary team.")
-
-# Section 5: fixed text per subtype (never written by Gemini). Only subtypes listed in
-# PATHOLOGIST_CHECKLIST_REVIEWED are printed; the others are drafts awaiting review.
-PATHOLOGIST_CHECKLIST = {
-    "Luminal A":       ["Usually low to intermediate histological grade",
-                        "Well-formed tubules",
-                        "Low mitotic count",
-                        "Low nuclear pleomorphism"],
-    # DRAFT - awaiting review
-    "Luminal B":       ["Usually intermediate to high histological grade",
-                        "Less tubule formation than Luminal A",
-                        "Higher mitotic count than Luminal A",
-                        "Moderate to marked nuclear pleomorphism"],
-    # DRAFT - awaiting review
-    "HER2(+)":         ["Usually high histological grade",
-                        "Marked nuclear pleomorphism, often with prominent nucleoli",
-                        "High mitotic count",
-                        "Little tubule formation; necrosis may be present"],
-    # DRAFT - awaiting review
-    "Triple Negative": ["Usually high histological grade, often in solid sheets",
-                        "Little or no tubule formation",
-                        "High mitotic count and marked nuclear pleomorphism",
-                        "Necrosis, pushing borders or a prominent lymphocytic infiltrate may be present"],
-}
-PATHOLOGIST_CHECKLIST_REVIEWED = {"Luminal A"}   # add a subtype here once its text has been reviewed
-
+REPORT_STATUS = "Report status: PRELIMINARY - pending IHC confirmation and pathologist verification"
+MANAGEMENT_LABEL = ("General, guideline-informed, conditional on confirmation. Not a prescription. Final decisions "
+                    "by the multidisciplinary team.")
+NO_ORDERS_NOTE = "Management considerations are general and conditional; no patient-specific orders are given."
 PDF_FOOTER = "Research prototype for clinician review. Not a medical device. Not a diagnosis."
+
+def pathologist_checklist(d):
+    """Items the pathologist ticks for this case (detailed report). Fixed text per subtype, not written by AI."""
+    sub = d["subtype"]
+    grade = d.get("hist_grade")
+    pattern = {"Luminal A": "Hormone-receptor positive, HER2-negative pattern confirmed on IHC",
+               "Luminal B": "Hormone-receptor positive, HER2-negative pattern confirmed on IHC",
+               "HER2(+)": "HER2 positive confirmed (IHC 3+, or ISH amplified if IHC 2+)",
+               "Triple Negative": "ER, PR and HER2 all negative confirmed on IHC (with ISH if HER2 is 2+)"}.get(sub)
+    rows = [("Invasive breast carcinoma confirmed on the slide", "[ ] Yes   [ ] No"),
+            (f"Histological grade agrees with the grade entered ({int(float(grade))})" if grade not in (None, "")
+             else "Histological grade recorded", "[ ] Yes   [ ] No"),
+            ("ER and PR IHC concordant with the AI receptor prediction", "[ ] Yes   [ ] No"),
+            ("HER2 IHC (with ISH if 2+) concordant with the AI prediction", "[ ] Yes   [ ] No")]
+    if pattern:
+        rows.append((pattern, "[ ] Yes   [ ] No"))
+    rows += [("Ki-67 result recorded" + (" (separates Luminal A from Luminal B)" if sub.startswith("Luminal") else ""),
+              "[ ] Yes   [ ] No"),
+             ("Highlighted patch regions are plausible tumour areas", "[ ] Yes   [ ] No"),
+             (f"AI result ({sub})", "[ ] Accepted   [ ] Rejected"),
+             ("Comment", "")]
+    return rows
+
+def workup_rows(d):
+    """(item, why) rows for the confirmation and work-up checklist: fixed per subtype + patient-specific rules."""
+    content = SUBTYPE_CONTENT.get(d["subtype"], SUBTYPE_CONTENT["Luminal A"])
+    return list(content["confirmation_workup"]) + conditional_workup(d)
 
 class _ReportPDF:
     """Shared layout for the simple and the detailed report (A4, Helvetica, Latin-1 text)."""
@@ -54,7 +58,7 @@ class _ReportPDF:
 
     def __init__(self, subtitle, compact=False):
         from fpdf import FPDF, FontFace   # imported on first use (keeps start-up fast)
-        self.compact = compact            # simple report: tighter spacing so it fits on one page
+        self.compact = compact            # simple report: tighter spacing, short bullets
         self.M = 10 if compact else 12
 
         class _FooterPDF(FPDF):
@@ -83,10 +87,15 @@ class _ReportPDF:
         pdf.set_y(self.M + 19)
 
     # ── building blocks ──
+    def room(self, need):
+        """Start a new page unless `need` mm fit on this one (keeps a block together)."""
+        if self.pdf.get_y() + need > self.pdf.h - self.M:
+            self.pdf.add_page()
+
     def heading(self, text, space=20):
         pdf = self.pdf
-        if pdf.get_y() + space > pdf.h - self.M:      # keep a heading with the start of its content
-            pdf.add_page()
+        self.room(space)                                 # keep a heading with the start of its content
+        pdf.set_fill_color(*PDF_LIGHT)                   # default row fill for each section's tables
         self.n += 1
         gap = 0.8 if self.compact else 1.5
         pdf.ln(gap)
@@ -115,16 +124,27 @@ class _ReportPDF:
 
     def callout(self, title, lines, fill=(253, 243, 220), edge=(214, 158, 46), ink=(140, 85, 0)):
         pdf = self.pdf
+        self.room(6 + 4.6 * max(1, len(lines)))
         pdf.set_fill_color(*fill); pdf.set_draw_color(*edge)
         pdf.set_font("Helvetica", "B", 8.5); pdf.set_text_color(*ink)
         pdf.cell(0, 5, _latin1(f"  {title}"), border="LTR", fill=True, new_x="LMARGIN", new_y="NEXT")
         pdf.set_font("Helvetica", "", 8.5); pdf.set_text_color(0, 0, 0)
         pdf.multi_cell(0, 4.1, _latin1("\n".join(f"- {x}" for x in lines)), border="LBR", fill=True, align="L",
                        padding=(0.5, 2, 1.5, 2), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_fill_color(*PDF_LIGHT)     # tables after a callout keep the usual light row fill
 
-    # ── 1. Header, patient and case details ──
+    def white_rows(self):
+        """Checklist-style tables (work-up, pathologist checklist, sign-off): white rows to write in."""
+        self.pdf.set_fill_color(255, 255, 255)
+
+    def _sizes(self):
+        return (8.4, 3.9) if self.compact else (9, 4.4)
+
+    # ── 1. Case and patient details ──
     def case_details(self, d, clinician):
         self.heading("Case and patient details")
+        self.para(REPORT_STATUS, size=8.8, style="B", h=4.4, color=(140, 85, 0))
+        self.pdf.ln(0.5)
         grade, fh = d.get("hist_grade"), d.get("family_history")
         dens = d.get("density")
         fields = [
@@ -139,6 +159,7 @@ class _ReportPDF:
             ("Slide file", d.get("file") or "N/A"),
             ("Tissue coverage*", "N/A" if dens in (None, "") else f"{str(dens).rstrip('%')}% of image"),
         ]
+        self.white_rows()                  # as before: white rows
         self.pdf.set_font("Helvetica", "", 8.8)
         with self.pdf.table(col_widths=(24, 26, 24, 26), line_height=4.6 if self.compact else 5.2,
                             first_row_as_headings=False,
@@ -150,7 +171,16 @@ class _ReportPDF:
         self.note("* Tissue coverage = share of the slide image detected as tissue; an image-quality check only. "
                   "BRCA family history is context only and is not a model input.")
 
-    # ── 2. Summary box ──
+    # ── 2. Provisional AI-assisted impression ──
+    def impression(self, d):
+        pdf = self.pdf
+        self.heading(PROVISIONAL_LABEL, space=30)
+        pdf.set_fill_color(*PDF_LIGHT); pdf.set_draw_color(*PDF_NAVY)
+        pdf.set_font("Helvetica", "", 9 if not self.compact else 8.6)
+        pdf.multi_cell(0, 4.6 if not self.compact else 4.2, _latin1("\n".join(provisional_impression(d))), border=1,
+                       fill=True, align="L", padding=(1.2, 2, 1.2, 2), new_x="LMARGIN", new_y="NEXT")
+
+    # ── 3. Summary table ──
     def summary_box(self, d, flags):
         pdf = self.pdf
         self.heading("Summary", space=58)
@@ -188,23 +218,78 @@ class _ReportPDF:
             self.callout("Flags to review", flags)
         self.note(f"{RELIABILITY_RULE} {OVERALL_CONFIDENCE_RULE} {PROBABILITY_NOTE}")
 
-    # ── 3. Interpretation ──
-    def interpretation(self, items, source):
+    # ── 4. Interpretation ──
+    def interpretation(self, items, source, d):
         self.heading("Interpretation", space=40)
         self.note(f"Source: {source}. {interpretation_basis(items, source)}")
         disclaimer = ai_disclaimer(items, source)
         if disclaimer:
             self.para("Note: " + disclaimer, size=8, style="B", h=3.9, color=PDF_GREY)
         self.pdf.ln(0.5)
-        size, h = (8.6, 4.0) if self.compact else (9, 4.4)
+        size, h = self._sizes()
+        typical = SUBTYPE_CONTENT.get(d["subtype"], {}).get("typical_features", [])
+        if typical:
+            self.room(12)
+            self.para(f"{d['subtype']} in clinical terms", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
+            self.pdf.ln(0.5 if self.compact else 0.8)
         for label, body in items:
-            if self.pdf.get_y() + 12 > self.pdf.h - self.M:
-                self.pdf.add_page()
-            self.para(label, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.room(12)
+            self.para(label + (" (AI-written)" if label in AI_EXTRA_LABELS else ""), size=size, style="B",
+                      h=h + 0.2, color=PDF_NAVY)
             self.para(body, size=size, h=h)
             self.pdf.ln(0.5 if self.compact else 0.8)
+        # Patient-specific rules (computed, never by Gemini)
+        lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
+        hr = high_risk_features(d)
+        if hr:
+            lines.append("High-risk features present: " + "; ".join(hr) + ".")
+        self.room(12)
+        self.para("Patient-specific features", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+        self.bullets(lines, size=size, h=h)
+        if needs_reliability_explainer(d):
+            self.note(RELIABILITY_EXPLAINER)
+        dis = discordance(d)
+        if dis:
+            self.pdf.ln(1)
+            self.callout("Discordance / uncertainty", dis["reasons"] + [dis["text"]],
+                         fill=(253, 232, 232), edge=(198, 40, 40), ink=(150, 20, 20))
 
-    # ── 4. What the model looked at ──
+    # ── 5. Recommended confirmation and work-up (checklist) ──
+    def workup(self, d):
+        rows = workup_rows(d)
+        self.heading("Recommended confirmation and work-up", space=30)
+        fs = 7.8 if self.compact else 8.4
+        self.pdf.set_font("Helvetica", "", fs)
+        self.white_rows()
+        with self.pdf.table(col_widths=(58, 72, 22, 34), line_height=3.8 if self.compact else 4.2,
+                            text_align=("LEFT", "LEFT", "LEFT", "LEFT"), headings_style=self.hdr,
+                            borders_layout="ALL", padding=(0.6, 1.2)) as t:
+            row = t.row()
+            for hd in ("Item", "Why", "Status", "Result"):
+                row.cell(hd)
+            for item, why in rows:
+                row = t.row()
+                row.cell(_latin1(item), style=self.bold); row.cell(_latin1(why))
+                row.cell("[ ] pending"); row.cell("")
+
+    # ── 6. Management considerations for the MDT ──
+    def management(self, d):
+        items = SUBTYPE_CONTENT.get(d["subtype"], {}).get("management_considerations", [])
+        size, h = self._sizes()
+        self.heading("Management considerations for the MDT", space=34)
+        self.para(MANAGEMENT_LABEL, size=8.4, style="B", h=4.0, color=(140, 85, 0))
+        self.bullets(items, size=size, h=h)
+        self.note(NO_ORDERS_NOTE)
+
+    # ── 7. Follow-up ──
+    def follow_up(self, d):
+        items = SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])
+        size, h = self._sizes()
+        self.heading("Follow-up", space=26)
+        self.bullets(items, size=size, h=h)
+
+    # ── 8a. What the model looked at (detailed only) ──
     def patches(self, d):
         pdf, top = self.pdf, (d.get("gallery") or [])[:5]
         gap = 3
@@ -230,21 +315,24 @@ class _ReportPDF:
         if d.get("attn_vals"):
             self.para(attention_share_note(d["attn_vals"]), size=8.5, h=4.2)
 
-    # ── 5. Pathologist review checklist (static text) ──
-    def checklist(self, subtype):
-        self.heading("Pathologist review checklist", space=34)
-        items = PATHOLOGIST_CHECKLIST.get(subtype)
-        if not items or subtype not in PATHOLOGIST_CHECKLIST_REVIEWED:
-            self.para(f"The checklist for {subtype} is awaiting review and is not shown yet.", size=9)
-            return
-        self.para(f"Features generally associated with {subtype} that a pathologist may check in the highlighted "
-                  "patches:", size=9)
-        self.bullets(items, size=9)
-        self.note("Fixed reference text, not generated by AI. The model does not detect or measure these features; "
-                  "it only shows which patches it relied on. Their presence or absence does not confirm or exclude "
-                  "the subtype.")
+    # ── 8b. Pathologist review checklist (detailed only; fixed text, ticked by the pathologist) ──
+    def checklist(self, d):
+        rows = pathologist_checklist(d)
+        self.heading("Pathologist review checklist", space=20 + 5.2 * len(rows))
+        self.pdf.set_font("Helvetica", "", 8.6)
+        self.white_rows()
+        with self.pdf.table(col_widths=(118, 68), line_height=5.0, text_align=("LEFT", "LEFT"),
+                            headings_style=self.hdr, borders_layout="ALL", padding=(0.6, 1.5)) as t:
+            row = t.row()
+            for hd in ("Check", "Pathologist"):
+                row.cell(hd)
+            for check, opts in rows:
+                row = t.row()
+                row.cell(_latin1(check)); row.cell(_latin1(opts))
+        self.note("Fixed checklist, not generated by AI. The model does not detect or measure these features; it only "
+                  "shows which patches it relied on.")
 
-    # ── 6. Input contributions ──
+    # ── 8c. Input contributions ──
     def contributions(self, d):
         sc = (d.get("contributions") or {}).get("subtype")
         self.heading(f"Input contributions to {d['subtype']} (model reliance)", space=48)
@@ -273,15 +361,9 @@ class _ReportPDF:
                   f"{d['subtype']}. With this patient's inputs: {sc['full']:.1f}%.", size=9)
         self.note(CONTRIB_CAPTION + " The values sum to the difference between these two figures.")
 
-    # ── 7. Recommended confirmation ──
-    def confirmation(self):
-        self.heading("Recommended confirmation", space=26)
-        self.bullets(CONFIRMATION_ITEMS, size=8.8 if self.compact else 9, h=4.0 if self.compact else 4.4)
-        self.note("No patient-specific treatment advice is given.")
-
-    # ── 8. Model performance and limitations (results/about_numbers.json only) ──
+    # ── 8d. Model performance and limitations (results/about_numbers.json only; detailed only) ──
     def performance(self, compact=False):
-        # detailed: keep the heading, table and notes together on one page
+        # keep the heading, table and notes together on one page
         self.heading("Model performance and limitations", space=72 if not compact else 26)
         m, A = active_metrics(), ABOUT_NUMBERS
         if not m:
@@ -306,21 +388,28 @@ class _ReportPDF:
                     row.cell(f"{m[task]['f1_macro']:.3f}"); row.cell(f"{m[task]['auc']:.3f}")
             self.pdf.ln(1)
         notes = [her2_caution() + " Confirm HER2 with IHC (ISH if 2+).", SUBTYPE_NOT_IMAGE_ONLY]
-        if not compact:   # the simple report already states the probability note and has no heatmaps
+        if not compact:   # the simple report has no heatmaps
             notes += [PROBABILITY_NOTE, "Heatmaps show where the model looked; they are not tumour boundaries."]
         self.bullets(notes, size=8.5 if compact else 8.8, h=3.9 if compact else 4.1)
 
-    # ── 9. Signature, date, disclaimer ──
-    def signoff(self, extra=""):
+    # ── 9. Sign-off (kept on one page) ──
+    def signoff(self, clinician=None, extra=""):
         pdf = self.pdf
-        if pdf.get_y() + 20 > pdf.h - self.M:
-            pdf.add_page()
-        pdf.ln(2 if self.compact else 3)
-        pdf.set_draw_color(180, 180, 180); pdf.line(self.M, pdf.get_y(), self.M + self.W, pdf.get_y()); pdf.ln(1.5)
-        pdf.set_font("Helvetica", "", 9)
-        pdf.cell(self.W / 2, 5, "Signature / date: ______________")
-        pdf.cell(self.W / 2, 5, f"Report Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}", align="R",
-                 new_x="LMARGIN", new_y="NEXT")
+        self.heading("Sign-off", space=62)
+        pdf.set_font("Helvetica", "", 8.8)
+        self.white_rows()
+        with pdf.table(col_widths=(46, 56, 50, 34), line_height=7.5, text_align=("LEFT", "LEFT", "LEFT", "LEFT"),
+                       headings_style=self.hdr, borders_layout="ALL", padding=(0.6, 1.5)) as t:
+            row = t.row()
+            for hd in ("Role", "Name", "Signature", "Date"):
+                row.cell(hd)
+            for role, name in (("Reviewing clinician", clinician or ""), ("Pathologist verification", ""),
+                               ("MDT discussion", "")):
+                row = t.row()
+                row.cell(role, style=self.bold); row.cell(_latin1(name)); row.cell(""); row.cell("")
+        pdf.ln(1.5)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(0, 4.5, f"Report generated: {time.strftime('%Y-%m-%d %H:%M:%S')}", new_x="LMARGIN", new_y="NEXT")
         self.note(REPORT_DISCLAIMER + (" " + extra if extra else ""))
         pdf.set_font("Helvetica", "I", 7.5); pdf.set_text_color(*PDF_GREY)
         pdf.cell(0, 3.8, f"Model: {BACKBONE_NAME}"); pdf.set_text_color(0, 0, 0)
@@ -329,17 +418,20 @@ class _ReportPDF:
         return bytes(self.pdf.output())
 
 def interpretation_items(d, summary, summary_source):
-    """(items, source) for section 3: the AI text if it has the labelled structure, otherwise the
-    template built from the same facts (e.g. a summary written by an older prompt version)."""
-    items = None
+    """(items, source) for the Interpretation section: the five fixed lines (always, computed by the software)
+    followed by Gemini's Narrative and Patch description when the AI text has that labelled structure."""
+    fixed = parse_interpretation(template_interpretation(report_facts(d)))
     if summary_source != TEMPLATE_SOURCE:
-        items = parse_interpretation(summary, AI_LABELS) or parse_interpretation(summary)
-    if items:
-        return items, summary_source
-    return parse_interpretation(template_interpretation(report_facts(d))), "fixed template (AI text not used)"
+        ai = parse_interpretation(summary, AI_LABELS)
+        if ai:
+            # the AI patch line ends with the MDT sentence, so the fixed last line does not repeat it
+            lbl, body = fixed[-1]
+            fixed[-1] = (lbl, body.removesuffix(" " + MDT_SENTENCE))
+            return fixed + ai, summary_source
+    return fixed, "fixed template (AI text not used)"
 
 def ai_disclaimer(items, source):
-    """The labelled caution shown next to AI-written patch description / management context, or None."""
+    """The labelled caution shown next to the AI-written narrative / patch description, or None."""
     if not any(lbl in AI_EXTRA_LABELS for lbl, _ in items or []):
         return None
     return AI_TEXT_ONLY_DISCLAIMER if TEXT_ONLY_SOURCE_NOTE in (source or "") else AI_PATCH_DISCLAIMER
@@ -349,9 +441,9 @@ def interpretation_basis(items, source):
     if not any(lbl in AI_EXTRA_LABELS for lbl, _ in items or []):
         return "Written only from facts computed by the software; no images were used."
     if TEXT_ONLY_SOURCE_NOTE in (source or ""):
-        return "Written from facts computed by the software; no patch images were sent."
-    return (f"Written from facts computed by the software and the {AI_PATCHES_FOR_GEMINI} top-attention patches "
-            "(not the whole slide).")
+        return "Fixed lines computed by the software; the narrative was AI-written from the same facts (no patch images sent)."
+    return (f"Fixed lines computed by the software; the narrative and patch description were AI-written from the same "
+            f"facts and the {AI_PATCHES_FOR_GEMINI} top-attention patches (not the whole slide).")
 
 def _report_flags(d):
     flags = clinical_consistency_flags(d["subtype"], receptor_surrogate_subtype(d["er"], d["pr"], d["her2"], d.get("ki67")),
@@ -366,23 +458,42 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
                       laterality=None, family_history=False, summary_source="Gemini API",
                       er_c=None, pr_c=None, her2_c=None, subtype_probs=None, slide_file=None,
                       low_tissue=False, attn_vals=None, contributions=None):
-    """Detailed A4 report, sections 1-9. `menopausal` and `laterality` are accepted for old callers
-    and not printed (no longer collected)."""
+    """Detailed A4 report. `menopausal` and `laterality` are accepted for old callers and not printed."""
     d = dict(case_id=case_id, er=er, pr=pr, her2=her2, subtype=subtype, conf=confidence, density=density,
              gallery=gallery, age=age, tumour_size=tumour_size, hist_grade=hist_grade, ki67=ki67,
              patient_id=patient_id, lymph_nodes=lymph_nodes, family_history=family_history, er_c=er_c,
              pr_c=pr_c, her2_c=her2_c, subtype_probs=subtype_probs, file=slide_file, low_tissue=low_tissue,
              attn_vals=attn_vals, contributions=contributions)
     r = _ReportPDF("Detailed report")
-    r.case_details(d, clinician)                                     # 1
-    r.summary_box(d, _report_flags(d))                               # 2
-    r.interpretation(*interpretation_items(d, summary, summary_source))   # 3
-    r.patches(d)                                                     # 4
-    r.checklist(subtype)                                             # 5
-    r.contributions(d)                                               # 6
-    r.confirmation()                                                 # 7
-    r.performance()                                                  # 8
-    r.signoff()                                                      # 9
+    r.case_details(d, clinician)                                          # 1
+    r.impression(d)                                                       # 2
+    r.summary_box(d, _report_flags(d))                                    # 3
+    r.interpretation(*interpretation_items(d, summary, summary_source), d)   # 4
+    r.workup(d)                                                           # 5
+    r.management(d)                                                       # 6
+    r.follow_up(d)                                                        # 7
+    r.pdf.add_page()                       # 8 (detailed only): the technical evidence starts on its own page
+    r.patches(d)
+    r.checklist(d)
+    r.contributions(d)
+    r.performance()
+    r.signoff(clinician)                                                  # 9
+    return r.output()
+
+def create_simple_report(d, clinician):
+    """Short 'simple' report (2 pages at most): the same sections 1-7 and 9 in short form, with the fixed
+    interpretation only (no AI text). Heatmaps, the checklist, contributions and performance are detailed-only."""
+    r = _ReportPDF("Simple report", compact=True)
+    r.case_details(d, clinician)
+    r.impression(d)
+    r.summary_box(d, _report_flags(d))
+    r.interpretation(parse_interpretation(template_interpretation(report_facts(d))),
+                     "fixed template (no AI text in the simple report)", d)
+    r.workup(d)
+    r.management(d)
+    r.follow_up(d)
+    r.signoff(clinician, "Heatmaps, the pathologist review checklist, the input contributions and the model "
+                         "performance are in the detailed report.")
     return r.output()
 
 def _pdf_jpeg(arr, width_mm, dpi=150, quality=80):

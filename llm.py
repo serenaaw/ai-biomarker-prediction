@@ -254,22 +254,146 @@ def report_facts(d):
         "inputs_not_provided": not_given,
         "receptors_versus_subtype": _receptor_agreement_sentence(subtype, d["er"], d["pr"], d["her2"]),
         "subtype_implied_by_predicted_receptors": surrogate or "not assessable",
+        # Patient-specific rules (report-richer), computed here, never by Gemini
+        "tumour_size_band": size_band_line(d.get("tumour_size")) or "not provided",
+        "lymph_nodes": nodes_line(d.get("lymph_nodes")),
+        "high_risk_features": high_risk_features(d),
+        "discordance": (discordance(d) or {}).get("reasons", []),
     }
+
+# ── Patient-specific report rules (computed by the software, never by Gemini) ─────────────────
+SIZE_BANDS = ((20, "<=20 mm"), (50, ">20-50 mm"))      # by size alone; above 50 -> ">50 mm"
+RELIABILITY_EXPLAINER = ("Reliability reflects how well the model performed on the test set for this receptor "
+                         "(AUC), not this patient's probability.")
+DISCORDANCE_NOT_RELIED_ON = "The AI result should not be relied on for this case."
+PROVISIONAL_LABEL = "Provisional AI-assisted impression"
+
+def size_band(mm):
+    """'<=20 mm', '>20-50 mm' or '>50 mm' from the tumour size alone; None if not given."""
+    if mm in (None, "") or mm != mm:
+        return None
+    mm = float(mm)
+    for limit, label in SIZE_BANDS:
+        if mm <= limit:
+            return label
+    return ">50 mm"
+
+def size_band_line(mm):
+    band = size_band(mm)
+    if band is None:
+        return None
+    return (f"Tumour size {float(mm):g} mm falls in the {band} range by size alone; formal staging needs "
+            "pathology and imaging.")
+
+def node_positive(status):
+    return str(status or "").startswith("N+")
+
+def nodes_line(status):
+    """The BCNB lymph-node category as entered, plus 'node-positive' if N+."""
+    if status in (None, "", "Unknown", "Not provided") or status != status:
+        return "Lymph nodes: not provided."
+    return f"Lymph nodes: {status}" + (" (node-positive)." if node_positive(status) else ".")
+
+def high_risk_features(d):
+    """Only the high-risk features present: grade 3, N+(>2), age 40 or under."""
+    out = []
+    try:
+        if d.get("hist_grade") not in (None, "") and int(float(d["hist_grade"])) == 3:
+            out.append("grade 3")
+    except (TypeError, ValueError):
+        pass
+    if str(d.get("lymph_nodes") or "") == "N+(>2)":
+        out.append("more than 2 positive lymph nodes (N+(>2))")
+    try:
+        if d.get("age") not in (None, "") and float(d["age"]) <= 40:
+            out.append("age 40 or under")
+    except (TypeError, ValueError):
+        pass
+    return out
+
+def discordance(d):
+    """{'reasons': [...], 'prioritise': '...', 'text': '...'} when receptors and subtype disagree, the top two
+    subtypes are close, or overall confidence is low / very low; None otherwise."""
+    sub, probs = d["subtype"], d.get("subtype_probs")
+    reasons, tests = [], []
+    agr = receptor_subtype_agreement(sub, d.get("er"), d.get("pr"), d.get("her2"))
+    if agr not in ("agrees", "not assessable"):
+        reasons.append(f"The predicted receptors {agr}.")
+        tests.append("ER, PR and HER2 by IHC (ISH if HER2 is 2+)")
+    tie = subtype_tie_flag(probs)
+    if tie:
+        reasons.append(tie)
+        pair = {n for n, _ in _ranked_subtypes(sub, d.get("conf"), probs)[:2]}
+        if pair == {"Luminal A", "Luminal B"}:
+            tests.append("Ki-67 (separates Luminal A from Luminal B)")
+        elif "HER2(+)" in pair:
+            tests.append("HER2 by IHC, with ISH if 2+")
+        else:
+            tests.append("ER, PR and HER2 by IHC (ISH if HER2 is 2+)")
+    level, _ = overall_confidence(sub, d.get("conf"), probs)
+    if level in ("low", "very low (indeterminate)"):
+        reasons.append(f"Overall confidence is {level}.")
+        if not tests:
+            tests.append("ER, PR and HER2 by IHC (ISH if HER2 is 2+)")
+    if not reasons:
+        return None
+    prioritise = "; ".join(dict.fromkeys(tests))
+    return {"reasons": reasons, "prioritise": prioritise,
+            "text": f"Prioritise: {prioritise}. {DISCORDANCE_NOT_RELIED_ON}"}
+
+def needs_reliability_explainer(d):
+    """A receptor shows a high probability (80% or more) but its reliability label is 'low'."""
+    for k in ("er", "pr", "her2"):
+        p = d.get(f"{k}_c")
+        if p is not None and float(p) >= 80 and marker_reliability(k.upper(), p) == "low":
+            return True
+    return False
+
+def provisional_impression(d):
+    """2-4 lines: subtype, receptor pattern, grade, size band, nodes, overall confidence. Never a diagnosis."""
+    level, _ = overall_confidence(d["subtype"], d.get("conf"), d.get("subtype_probs"))
+    rec = ", ".join(f"{m} {marker_status(d[m.lower()], d.get(f'{m.lower()}_c'))}" for m in ("ER", "PR", "HER2"))
+    conf = d.get("conf")
+    lines = [f"Model output most consistent with {d['subtype']}"
+             + (f" ({float(conf):.1f}%)" if conf is not None else "") + f"; predicted receptor pattern: {rec}."]
+    g, band = d.get("hist_grade"), size_band(d.get("tumour_size"))
+    parts = [f"histological grade {int(float(g))}" if g not in (None, "") else "histological grade not provided",
+             (f"tumour {float(d['tumour_size']):g} mm ({band} by size alone)" if band else "tumour size not provided"),
+             nodes_line(d.get("lymph_nodes")).rstrip(".").replace("Lymph nodes:", "lymph nodes")]
+    lines.append(parts[0][0].upper() + "; ".join(parts)[1:] + ".")
+    lines.append(f"Overall confidence: {level}. Not a diagnosis: requires IHC confirmation and pathologist verification.")
+    return lines
+
+def conditional_workup(d):
+    """Extra work-up rows that depend on this patient: germline BRCA1/2 testing (Triple Negative, age 60 or
+    under) and systemic staging imaging (node-positive)."""
+    from report_content import CONDITIONAL_WORKUP
+    rows = []
+    try:
+        young = d.get("age") not in (None, "") and float(d["age"]) <= 60
+    except (TypeError, ValueError):
+        young = False
+    if d.get("subtype") == "Triple Negative" and young:
+        rows.append(CONDITIONAL_WORKUP["brca_tn_age60"])
+    if node_positive(d.get("lymph_nodes")):
+        rows.append(CONDITIONAL_WORKUP["staging_node_pos"])
+    return rows
 
 # Section 3 of the reports: five labelled lines, written by Gemini or by the template below
 INTERP_LABELS = ("What was predicted", "How sure the model is", "Image alone versus this patient's inputs",
                  "Clinical inputs that moved the prediction", "Agreement between receptors and subtype")
-# The AI version adds two labelled parts after the five lines; the template never has them
-AI_EXTRA_LABELS = ("Patch description", "Management context")
-AI_LABELS = INTERP_LABELS + AI_EXTRA_LABELS
+# Gemini writes only these two labelled parts; the five lines above are always the fixed template, and
+# management, work-up and follow-up come from report_content.py (never from Gemini)
+AI_EXTRA_LABELS = ("Narrative", "Patch description")
+AI_LABELS = AI_EXTRA_LABELS
 MDT_SENTENCE = "Management is decided by the multidisciplinary team."   # last sentence of every interpretation
 # Images sent to Gemini: the top-attention patches only (the PDF still shows ATTN_SHARE_TOP_K of them)
 AI_PATCHES_FOR_GEMINI = 3
 AI_PATCH_PX, AI_PATCH_JPEG_QUALITY = 224, 80
-AI_PATCH_DISCLAIMER = ("Patch description and management context are AI-written from 3 sampled patches, not "
-                       "validated for histopathology, and not a diagnosis.")
-AI_TEXT_ONLY_DISCLAIMER = ("Management context is AI-written, not validated for histopathology, and not a diagnosis. "
-                           "No patch images were sent for this summary.")
+AI_PATCH_DISCLAIMER = ("The narrative and patch description are AI-written from the computed facts and 3 sampled "
+                       "patches, not validated for histopathology, and not a diagnosis.")
+AI_TEXT_ONLY_DISCLAIMER = ("The narrative is AI-written from the computed facts, not validated for histopathology, "
+                           "and not a diagnosis. No patch images were sent for this summary.")
 NO_IMAGES_PATCH_TEXT = "Not available: the patch images could not be sent, so no patch description was written."
 TEXT_ONLY_SOURCE_NOTE = "text only: patch images not sent"
 
@@ -350,13 +474,23 @@ def _drug_names(text):
     """Specific drug names found in `text` (whole word, case-insensitive), in order, no repeats."""
     return list(dict.fromkeys(m.group(1).lower() for m in _DRUG_RE.finditer(text)))
 
+# Internal fact keys (snake_case, e.g. overall_confidence, image_alone) must never reach the report text
+_KEY_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*[A-Za-z0-9]\b")
+# Doses and dosing words; treatment orders
+_DOSE_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|ml|units?|iu|gy)\b(?:\s*/\s*(?:m2|m\^2|kg|day|week))?"
+                      r"|\bmg\s*/\s*(?:m2|kg)\b|\b(?:dose|doses|dosage|dosing)\b", re.I)
+_ORDER_RE = re.compile(r"\bshould be treated with\b|\bshould receive\b|\bmust be treated\b|\bmust receive\b", re.I)
+
+def _leaked_keys(text):
+    return list(dict.fromkeys(_KEY_RE.findall(text)))
+
 def _interpretation_problems(text, facts):
     """[(kind, explanation)] for an AI interpretation that breaks a rule; [] if it is acceptable.
-    Checks: the seven labelled parts in order, the fixed last sentence, every number is in the facts,
-    and no specific drug names."""
+    Checks: the two labelled parts in order, the fixed last sentence, every number is in the facts, no specific
+    drug names, no doses, no treatment orders ("should be treated with") and no internal key names."""
     problems = []
     if parse_interpretation(text, AI_LABELS) is None:
-        problems.append(("format", "it must be exactly seven lines, each starting with one of these labels, in "
+        problems.append(("format", "it must be exactly two lines, each starting with one of these labels, in "
                                    "this order: " + "; ".join(AI_LABELS)))
     if not text.rstrip().endswith(MDT_SENTENCE):
         problems.append(("ending", f'it must end with exactly this sentence: "{MDT_SENTENCE}"'))
@@ -365,43 +499,77 @@ def _interpretation_problems(text, facts):
         problems.append(("numbers", "it used numbers that are not in CASE FACTS: " + ", ".join(unknown)))
     drugs = _drug_names(text)
     if drugs:
-        problems.append(("drugs", "it named specific drugs (" + ", ".join(drugs) + "); name drug classes only"))
+        problems.append(("drugs", "it named specific drugs (" + ", ".join(drugs) + "); do not name any drug"))
+    doses = list(dict.fromkeys(m.group(0) for m in _DOSE_RE.finditer(text)))
+    if doses:
+        problems.append(("doses", "it mentioned doses or dosing (" + ", ".join(doses) + "); do not"))
+    if _ORDER_RE.search(text):
+        problems.append(("orders", 'it gave a treatment order such as "should be treated with"; do not'))
+    keys = _leaked_keys(text)
+    if keys:
+        problems.append(("keys", "it used internal field names (" + ", ".join(keys) + "); use plain words"))
     return problems
+
+# Plain-language labels for the facts in the prompt (Gemini never sees the internal snake_case keys)
+FACT_LABELS = {
+    "predicted_subtype": "Predicted subtype (probability)",
+    "runner_up_subtype": "Runner-up subtype (probability)",
+    "margin_percentage_points": "Margin between the top two subtypes (percentage points)",
+    "overall_confidence": "Overall confidence",
+    "receptor_predictions": "Receptor predictions",
+    "result": "Result", "probability": "Probability", "reliability": "Reliability (from the test-set AUC)",
+    "image_alone": "Image alone (all clinical inputs at the training average)",
+    "with_patient_inputs": "With this patient's clinical inputs",
+    "inputs_pushing_towards_predicted_subtype": "Inputs that pushed towards the predicted subtype (points)",
+    "inputs_pushing_away_from_predicted_subtype": "Inputs that pushed away from the predicted subtype (points)",
+    "inputs_with_little_effect": "Inputs with little effect",
+    "inputs_not_provided": "Inputs not provided (training average used)",
+    "receptors_versus_subtype": "Receptors versus subtype",
+    "subtype_implied_by_predicted_receptors": "Subtype implied by the predicted receptors",
+    "tumour_size_band": "Tumour size band",
+    "lymph_nodes": "Lymph nodes",
+    "high_risk_features": "High-risk features present",
+    "discordance": "Discordance or uncertainty",
+}
+
+def _plain_facts(d):
+    """The facts with plain-language labels instead of the internal keys (recursively)."""
+    if isinstance(d, dict):
+        return {FACT_LABELS.get(k, k): _plain_facts(v) for k, v in d.items()}
+    return d
 
 def _interpretation_prompt(facts, with_images=True):
     k = AI_PATCHES_FOR_GEMINI
     if with_images:
         seen = (f"- You also receive {k} image patches (H&E, {AI_PATCH_PX} px), the {k} tiles the model gave the most "
                 f"attention. You see these {k} sampled patches only, not the whole slide, and no heatmap.")
-        patch_line = (f"{AI_EXTRA_LABELS[0]}: one to three sentences describing only what is visible in the {k} patches, "
+        patch_line = (f"{AI_EXTRA_LABELS[1]}: one to three sentences describing only what is visible in the {k} patches, "
                       'in careful language ("appears", "may"). Do not claim tumour boundaries or a diagnosis. If the '
                       "patches seem inconsistent with the predicted subtype or receptor results, say so neutrally.")
     else:
         seen = "- No images were sent with this request: you have not seen the slide or any patch."
-        patch_line = f"{AI_EXTRA_LABELS[0]}: write exactly: {NO_IMAGES_PATCH_TEXT}"
-    return f"""You are writing the "Interpretation" section of a decision-support report for pathologists at Universiti Malaya Medical Centre (UMMC), Malaysia. A deep learning model ({BACKBONE_NAME}) analysed one breast cancer H&E slide image together with {N_CLIN_WORD} clinical inputs (age, tumour size, histological grade, lymph nodes).
+        patch_line = f"{AI_EXTRA_LABELS[1]}: write exactly: {NO_IMAGES_PATCH_TEXT}"
+    return f"""You are helping to write the "Interpretation" section of a decision-support report for pathologists and the multidisciplinary team at Universiti Malaya Medical Centre (UMMC), Malaysia. A deep learning model ({BACKBONE_NAME}) analysed one breast cancer H&E slide image together with {N_CLIN_WORD} clinical inputs (age, tumour size, histological grade, lymph nodes). The software has already written the fixed lines of the section (what was predicted, how sure, image alone versus the patient's inputs, which inputs moved the prediction, agreement of receptors and subtype). You write only a short narrative around them and the patch description.
 
 CASE FACTS (computed by the software; these are the ONLY facts and numbers you may use):
-{_facts_text(facts)}
+{_facts_text(_plain_facts(facts))}
 
 Notes on the facts:
-- image_alone is the predicted-subtype probability from the same image with all {N_CLIN_WORD} clinical inputs set to the training average. with_patient_inputs is the probability with this patient's values.
+- "Image alone" is the predicted-subtype probability from the same image with all {N_CLIN_WORD} clinical inputs at the training average; "With this patient's clinical inputs" is the probability with this patient's values.
 - The points next to each input are exact Shapley values: how much that input moved the predicted-subtype probability, in percentage points. They show what the prediction relied on, not causation.
+- "Reliability" comes from how well the model performed on the test set for that receptor, not from this patient's probability.
 - Probabilities are raw, uncalibrated model outputs.
 {seen}
 
-Write exactly seven lines, in this order. Start each line with its label exactly as written below, then a colon, then one to three short sentences in plain words for a clinician:
-{INTERP_LABELS[0]}: the predicted subtype with its probability and the runner-up; the three receptor results with their probabilities.
-{INTERP_LABELS[1]}: the overall_confidence and the margin in percentage points; say that the probabilities are raw model outputs.
-{INTERP_LABELS[2]}: compare image_alone with with_patient_inputs, quoting both numbers. If they are "not available", say that input contributions are not available.
-{INTERP_LABELS[3]}: which inputs pushed towards and which pushed away from the predicted subtype, with their points. Mention inputs_not_provided only if that list is not empty. Say that this shows reliance, not causation.
-{INTERP_LABELS[4]}: state receptors_versus_subtype as given; if subtype_implied_by_predicted_receptors differs from the predicted subtype, say so (a predicted Luminal A or Luminal B agrees with {LUMINAL_UNDETERMINED}; Luminal A versus B is separated by Ki-67, which this system does not use).
-{patch_line}
-{AI_EXTRA_LABELS[1]}: a short, general management context for the predicted subtype: name drug classes or approaches only, with no doses, no regimens and no patient-specific advice. End this line with exactly this sentence: "{MDT_SENTENCE}"
+Write exactly two lines, in this order. Start each line with its label exactly as written below, then a colon:
+{AI_EXTRA_LABELS[0]}: two to four short sentences in plain clinical language that tie the facts together: what the model output suggests and how sure it is (agreement of receptors and subtype, the margin, the reliability), any high-risk features present, and any discordance or uncertainty listed. Say that the result needs IHC confirmation and pathologist verification.
+{patch_line} End this line with exactly this sentence: "{MDT_SENTENCE}"
 
 HARD RULES:
-- Never override the model's predicted subtype or receptor results.
+- Never override the model's predicted subtype or receptor results, and never state a diagnosis.
 - Use only numbers that appear in CASE FACTS, copied exactly as written there; do not invent percentages or statistics.
+- Use plain words only; never write field names, variable names or anything with an underscore.
+- Do not name any drug, dose, regimen or schedule, and do not write treatment orders such as "should be treated with". Management is covered elsewhere in the report.
 - Never say that an input caused, drove, determines or explains the subtype; say the prediction "relied on" it.
 - Do not state a stage, prognosis or survival for this patient.
 - Plain text only: no markdown, bullets, headings or emoji; nothing before the first line and nothing after the final sentence."""
@@ -427,7 +595,9 @@ def _with_fixed_patch_line(text):
     items = parse_interpretation(text, AI_LABELS)
     if not items:
         return text
-    return "\n".join(f"{lbl}: {NO_IMAGES_PATCH_TEXT if lbl == AI_EXTRA_LABELS[0] else body}" for lbl, body in items)
+    # the patch line keeps the fixed sentence and the closing MDT sentence
+    return "\n".join(f"{lbl}: {NO_IMAGES_PATCH_TEXT + ' ' + MDT_SENTENCE if lbl == AI_EXTRA_LABELS[1] else body}"
+                     for lbl, body in items)
 
 def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
                         er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
