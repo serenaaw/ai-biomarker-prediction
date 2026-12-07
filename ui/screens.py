@@ -3,8 +3,7 @@ import os, io, base64, html
 import numpy as np
 from PIL import Image
 from config import (
-    ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS, ABOUT_TASKS, ATTN_SHARE_TOP_K, MAX_PATCHES, PATCH_SIZE, SUBTYPE_COLOURS,
-    SUBTYPE_NOT_IMAGE_ONLY
+    ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS, ABOUT_TASKS, ATTN_SHARE_TOP_K, MAX_PATCHES, PATCH_SIZE
 )
 from db import authenticate, create_account, get_db, hash_password, SIGNUP_ROLES
 from model import start_model_preload
@@ -238,9 +237,6 @@ def _ring(value, colour, size=118, lo=0.0, hi=1.0):
 REL_COLOURS = {"higher": "#2E9E6B", "moderate": "#E8A23A", "low": "#C62828"}
 
 def _about_performance(A, act):
-    import altair as alt
-    import pandas as pd
-    import plotly.graph_objects as go
     st.markdown('<div class="care-chip">' + svg_icon("alert", 16) + '<span><b>Read with care.</b> Research decision '
                 f'support. {term("HER2")} is the least reliable output; confirm with {term("IHC")}.</span></div>',
                 unsafe_allow_html=True)
@@ -268,85 +264,6 @@ def _about_performance(A, act):
         b = det["bootstrap"]
         st.caption(f"{RELIABILITY_RULE.split(', or a probability')[0]}. Intervals: {b['interval']} bootstrap, "
                    f"{b['resamples']:,} resamples of the {A['dataset']['test']} test patients.")
-
-    # 2. Accuracy per backbone with the majority-class baseline, and per-subtype F1
-    acc_df = pd.DataFrame([{"Task": t, "Backbone": b, "Accuracy": 100 * met[b][t]["acc"]} for b in bbs for t in tasks])
-    bars = alt.Chart(acc_df).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
-        x=alt.X("Task:N", sort=tasks, title=None, axis=alt.Axis(labelAngle=0, labelFontSize=13)),
-        xOffset=alt.XOffset("Backbone:N", sort=bbs),
-        y=alt.Y("Accuracy:Q", scale=alt.Scale(domain=[0, 100]), title="Test accuracy (%)"),
-        color=alt.Color("Backbone:N", sort=bbs, title=None,
-                        scale=alt.Scale(domain=bbs, range=["#F2B8CE", "#1FA39A", "#C2185B"][-len(bbs):]),
-                        legend=alt.Legend(orient="top")),
-        tooltip=["Backbone", "Task", alt.Tooltip("Accuracy:Q", format=".1f", title="Accuracy (%)")])
-    layers = [bars]
-    if det:
-        base_df = pd.DataFrame([{"Task": t, "Majority baseline": 100 * det["tasks"][t]["majority_baseline_acc"]}
-                                for t in tasks if t in det["tasks"]])
-        layers.append(alt.Chart(base_df).mark_tick(color="#2B2233", thickness=3, size=70).encode(
-            x=alt.X("Task:N", sort=tasks), y="Majority baseline:Q",
-            tooltip=["Task", alt.Tooltip("Majority baseline:Q", format=".1f", title="Majority baseline (%)")]))
-    chart = alt.layer(*layers).properties(height=300).configure_axis(
-        labelColor="#4A3645", titleColor="#4A3645", gridColor="#F6E9EF", domainColor="#EBC6D6"
-    ).configure_legend(labelColor="#4A3645").configure_view(stroke=None)
-    c1, c2 = st.columns([1.2, 1])
-    with c1:
-        with st.container(border=True):
-            st.markdown("**Test accuracy per backbone**")
-            st.altair_chart(chart, use_container_width=True)
-            if det:
-                bl = ", ".join(f"{t} {100 * det['tasks'][t]['majority_baseline_acc']:.1f}%" for t in tasks)
-                st.caption(f"Dark tick = majority baseline: accuracy from always predicting the most common class "
-                           f"among the test patients ({bl}). A bar near its tick means accuracy alone shows little; "
-                           "use AUC.")
-    with c2:
-        with st.container(border=True):
-            st.markdown(f"**Per-subtype {term('F1')} ({act})**", unsafe_allow_html=True)
-            if det:
-                sf = det["subtype_f1"]
-                names = list(sf)
-                fig = go.Figure(go.Bar(
-                    y=[f"{n} ({sf[n]['f1']:.2f})" for n in names], x=[sf[n]["f1"] for n in names], orientation="h",
-                    marker_color=[SUBTYPE_COLOURS.get(n, "#C2185B") for n in names],
-                    error_x=dict(type="data", symmetric=False, color="#4A3645", thickness=1.6, width=6,
-                                 array=[sf[n]["ci"][1] - sf[n]["f1"] for n in names],
-                                 arrayminus=[sf[n]["f1"] - sf[n]["ci"][0] for n in names]),
-                    hovertemplate="%{y}: F1 %{x:.3f}<extra></extra>"))
-                fig.update_layout(height=300, margin=dict(l=0, r=10, t=6, b=30), plot_bgcolor="rgba(0,0,0,0)",
-                                  paper_bgcolor="rgba(0,0,0,0)", font=dict(color="#2B2233", family="Inter"),
-                                  xaxis=dict(range=[0, 1], title="F1 (whisker = 95% CI)", gridcolor="#F6E9EF"),
-                                  yaxis=dict(autorange="reversed"))
-                st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-            else:
-                st.caption("Per-subtype figures need the saved test predictions for this backbone.")
-
-    # 3. Confusion matrix (rows = true class)
-    if det:
-        cm = det["subtype_confusion"]
-        z, labs = cm["rows_true_cols_pred"], cm["labels"]
-        h1, h2 = st.columns([1.2, 1])
-        with h1:
-            with st.container(border=True):
-                st.markdown(f"**Subtype confusion matrix ({act}, {A['dataset']['test']} test patients)**")
-                fig = go.Figure(go.Heatmap(z=z, x=labs, y=labs, colorscale="Blues", showscale=False,
-                                           text=z, texttemplate="%{text}", textfont=dict(size=15),
-                                           hovertemplate="True %{y}, predicted %{x}: %{z}<extra></extra>"))
-                fig.update_layout(height=330, margin=dict(l=0, r=0, t=6, b=0), paper_bgcolor="rgba(0,0,0,0)",
-                                  font=dict(color="#2B2233", family="Inter"),
-                                  xaxis=dict(title="Predicted", side="bottom"),
-                                  yaxis=dict(title="True", autorange="reversed"))
-                st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
-        with h2:
-            bal = A.get("class_balance_test", {})
-            rows = "".join(f'<div class="sbar-row"><span>{html.escape(k)}</span><div class="bar"><span style="width:{v}%;'
-                           f'background:{"#E8A23A" if k.startswith("HER2") else SUBTYPE_COLOURS.get(k, "#C2185B")};">'
-                           f'</span></div><span class="sbar-val">{v:.1f}%</span></div>' for k, v in bal.items())
-            h = met[act].get("HER2", {})
-            called = (f"At the 0.5 threshold {act} called {h['n_pred_pos']} test patients HER2-positive; "
-                      f"{h['n_true_pos']} were." if "n_pred_pos" in h else "")
-            st.markdown(f'<div class="card"><h4>Test-set class balance</h4>{rows}'
-                        f'<p style="margin-top:10px;font-size:.84rem;color:#6B5566;">{called} '
-                        f'{html.escape(SUBTYPE_NOT_IMAGE_ONLY)}</p></div>', unsafe_allow_html=True)
 
     # 4. Full numbers for every backbone
     with st.expander("All backbones: full test-set numbers"):
@@ -456,22 +373,3 @@ def _about_heatmaps(A):
         st.markdown(f'<div class="card"><div class="bag-grid">{cells}</div></div>', unsafe_allow_html=True)
         st.caption("Run a slide diagnosis to see its bag.")
 
-    # Evidence that the explanations are sound (numbers from about_numbers.json)
-    dl, sc = (A or {}).get("deletion"), (A or {}).get("shap_check")
-    if dl or sc:
-        st.markdown(section_title("Checks on the explanations", "check", 10), unsafe_allow_html=True)
-        cards = ""
-        if dl:
-            cards += (f'<div class="card"><h4>Deletion test ({dl["patients"]} test patients)</h4>'
-                      f'<div class="test-num">{dl["gradcam_drop"]:.3f} vs {dl["random_drop"]:.3f}</div>'
-                      f'<p>Probability drop when the Grad-CAM regions are masked, against random regions. Grad-CAM '
-                      f'had the larger effect in {dl["gradcam_wins"]} of {dl["patients"]} patients '
-                      '(measured on an earlier version of the model). The regions '
-                      'matter to the model; that does not make them tumour.</p></div>')
-        if sc:
-            cards += (f'<div class="card"><h4>Input contributions vs the SHAP library: {sc["result"]}</h4>'
-                      f'<div class="test-num">max difference {sc["max_diff_pp"]} points</div>'
-                      f'<p>{sc["values"]} values compared ({sc["cases"]} cases &times; {sc["tasks"]} tasks &times; '
-                      f'{sc["inputs"]} clinical inputs) with {sc["library"]}, image held fixed. '
-                      'This checks the arithmetic, not whether the model is right.</p></div>')
-        st.markdown(f'<div class="test-grid">{cards}</div>', unsafe_allow_html=True)
