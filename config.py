@@ -1,5 +1,19 @@
 import os, json, logging
 
+def get_setting(name, default=None):
+    """Environment variable (from .env or the host) if it is set, exactly as os.getenv returns it;
+    only if it is not set at all, the Streamlit secret of the same name (e.g. .streamlit/secrets.toml
+    or a cloud host's secrets). Never raises: no secrets file -> `default`."""
+    value = os.getenv(name)
+    if value is not None:
+        return value
+    try:
+        import streamlit as st
+        value = st.secrets.get(name)
+    except Exception:
+        value = None
+    return default if value is None else str(value)
+
 # ── Constants ──────────────────────────────────────────────────────────────────
 # Must match the training notebook exactly: 4 clinical features (Ki-67 is not used)
 # (old app.py had 7 features including HER2_expression and luminal_b_signal — those

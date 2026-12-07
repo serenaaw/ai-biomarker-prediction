@@ -2,7 +2,7 @@ import os, io, re, time
 import numpy as np
 from PIL import Image
 from config import (
-    active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
+    active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
     GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LUMINAL_UNDETERMINED,
     MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
@@ -485,7 +485,7 @@ def _strip_emoji(text):
 def _call_gemini(prompt, images=None):
     """Try each model in the chain; retry 429/503 with backoff. `images`: optional list of JPEG bytes,
     sent as image parts before the text prompt. Returns (text, model, last_error)."""
-    api_key = os.getenv("GEMINI_API_KEY")
+    api_key = get_setting("GEMINI_API_KEY")   # environment / .env first, then st.secrets
     if not api_key:
         log.error("Gemini call skipped: GEMINI_API_KEY not set in .env")
         return None, None, "GEMINI_API_KEY not set"

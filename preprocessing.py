@@ -3,7 +3,7 @@ import numpy as np
 from PIL import Image
 import torch
 from config import (
-    CLINICAL_FEATURES, DISPLAY_MAX_W, LUMINAL_UNDETERMINED, MAX_DECODE_PIXELS, MAX_PATCHES, NO_TISSUE_MSG, PATCH_SIZE, TILE_MIN_TILES,
+    CLINICAL_FEATURES, DISPLAY_MAX_W, get_setting, LUMINAL_UNDETERMINED, MAX_DECODE_PIXELS, MAX_PATCHES, NO_TISSUE_MSG, PATCH_SIZE, TILE_MIN_TILES,
     TILE_REFUSE_BELOW, TILE_SAT_THRESHOLD, TILE_TISSUE_FRAC, TILE_TISSUE_FRAC_RELAXED, TOO_LITTLE_TISSUE_MSG
 )
 from model import VIT_MEAN, VIT_STD
@@ -64,6 +64,17 @@ def build_clinical_tensor(clin, stats):
         vec.append(0.0 if v is None else (float(v) - mean) / (std + 1e-8))
     return torch.tensor([vec], dtype=torch.float32)
 
+def max_slide_mp():
+    """Optional upload limit in megapixels from the MAX_SLIDE_MP setting (environment or st.secrets).
+    Unset, empty or not a positive number -> None (no limit; behaviour unchanged)."""
+    raw = get_setting("MAX_SLIDE_MP")
+    try:
+        v = float(raw) if raw not in (None, "") else None
+    except ValueError:
+        logging.getLogger("ummc.slide").warning("MAX_SLIDE_MP=%r is not a number; no upload limit applied", raw)
+        return None
+    return v if v is not None and v > 0 else None
+
 class SlideError(ValueError):
     """A problem with the uploaded image whose message is safe and meant to be shown to the user."""
 
@@ -76,8 +87,12 @@ def load_slide(file_bytes):
     1/4 or 1/8 scale; `downscale` records the factor so the UI can warn."""
     import cv2
     try:
-        full = Image.open(io.BytesIO(file_bytes))
+        full = Image.open(io.BytesIO(file_bytes))   # reads the header only; pixels are decoded later
         w0, h0 = full.size
+        max_mp = max_slide_mp()
+        if max_mp is not None and w0 * h0 / 1e6 > max_mp:
+            raise SlideError(f"This image is too large for this server. Please crop the tumour region to "
+                             f"under {max_mp:g} megapixels.")
         downscale = 1
         while w0 * h0 / downscale ** 2 > MAX_DECODE_PIXELS and downscale < 8:
             downscale *= 2

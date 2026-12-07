@@ -2,7 +2,7 @@ import streamlit as st
 import os, re, time, logging, hmac
 import sqlite3
 import hashlib
-from config import DB_PATH, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
+from config import DB_PATH, get_setting, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
 
 # ── Database ───────────────────────────────────────────────────────────────────
 def get_db():
@@ -168,9 +168,10 @@ def authenticate(staff_id, password):
 SIGNUP_ROLES = {"Clinician": "clinician", "Other": "other"}   # stored in users.report_role; never "admin"
 
 def admin_usernames():
-    """Usernames (staff IDs) with the admin role, from ADMIN_USERS in .env (comma separated).
-    Default: nobody. Re-read on every call so a .env change applies on the next rerun."""
-    return {u.strip().lower() for u in os.getenv("ADMIN_USERS", "").split(",") if u.strip()}
+    """Usernames (staff IDs) with the admin role, from ADMIN_USERS in .env (comma separated), or
+    st.secrets if the variable is not set. Default: nobody. Re-read on every call so a .env change
+    applies on the next rerun."""
+    return {u.strip().lower() for u in get_setting("ADMIN_USERS", "").split(",") if u.strip()}
 
 def is_admin(user):
     """True only if the logged-in account exists in the DB and its username is in ADMIN_USERS.
