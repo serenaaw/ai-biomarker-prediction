@@ -86,6 +86,11 @@ def _clear_case_state():
         st.session_state.pop(k, None)
     st.session_state["uploader_key"] += 1
 
+def _new_case():
+    """"New Case" (sidebar) and "Start a new case" (Medical Report): clear the case, open Patient Data."""
+    _clear_case_state()
+    st.session_state["page"] = "Patient Data"   # start the new case at step 1
+
 def main_portal():
     import cv2
     import pandas as pd
@@ -144,8 +149,7 @@ def main_portal():
                         f'</div></div></div>', unsafe_allow_html=True)
 
         if st.button("New Case", icon=":material/add_circle:", use_container_width=True):
-            _clear_case_state()
-            st.session_state["page"] = "Patient Data"   # start the new case at step 1
+            _new_case()
             st.rerun()
 
         if st.button("Log Out", icon=":material/logout:", use_container_width=True):
@@ -614,6 +618,8 @@ def main_portal():
             if data.get("low_tissue"):
                 st.warning(LOW_TISSUE_WARNING)
             render_receptor_cards(data)
+            st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
+                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             col_img, col_res = st.columns([1.1, 1])
             with col_img:
                 st.markdown('<div class="magnifier-container">', unsafe_allow_html=True)
@@ -642,6 +648,8 @@ def main_portal():
                     f'</div>',
                     unsafe_allow_html=True
                 )
+            st.button("Continue to Explanation (XAI)", key="sd_next_xai_bottom", icon=":material/arrow_forward:",
+                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
 
         elif not file:
             st.markdown(
@@ -657,9 +665,11 @@ def main_portal():
         st.markdown('<div class="page-banner"><div class="page-header">Explainability (XAI)</div>'
                     '<div class="page-sub">MIL attention and Grad-CAM show which regions the model '
                     'relied on.</div></div>', unsafe_allow_html=True)
-        render_flow(3 if "data" in st.session_state else 2)
+        render_flow(4 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
+            st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
+                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
             data = st.session_state["data"]
             c1, c2, c3 = st.columns(3)
             with c1:
@@ -754,6 +764,8 @@ def main_portal():
                     f'<span style="color:#C2185B;font-weight:600;">■</span> Lower attention patches</div>',
                     unsafe_allow_html=True
                 )
+            st.button("Continue to Medical Report", key="xai_next_report_bottom", icon=":material/arrow_forward:",
+                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Available</strong>'
@@ -774,7 +786,7 @@ def main_portal():
         st.markdown('<div class="page-banner"><div class="page-header">Medical Report</div>'
                     '<div class="page-sub">AI-assisted narrative and downloadable PDF for clinician '
                     'review.</div></div>', unsafe_allow_html=True)
-        render_flow(3 if "data" in st.session_state else 2)
+        render_flow(5 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
             data        = st.session_state["data"]
@@ -956,6 +968,9 @@ def main_portal():
                 st.markdown('<div class="custom-info"><strong>No AI summary yet</strong><br>Click '
                             '<b>Generate AI summary</b> to create the detailed explanation. The simple '
                             'report is available without it.</div>', unsafe_allow_html=True)
+            # Last step: no "Continue"; same action as the sidebar "New Case"
+            st.button("Start a new case", key="mr_new_case", icon=":material/add_circle:", width="stretch",
+                      on_click=_new_case)
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Found</strong>'

@@ -59,9 +59,10 @@ def svg_icon(name, size=22):
 AGE_RANGE, TUMOUR_RANGE, NODES_RANGE = (20, 90), (1, 200), (0, 60)
 
 def render_flow(current):
-    """Workflow progress: 1 Clinical data > 2 Upload slide > 3 Results (current step in the gradient)."""
+    """Workflow progress: 1 Clinical data > 2 Upload slide > 3 Results > 4 Explanation > 5 Report
+    (current step in the gradient, earlier steps ticked). The row wraps on a narrow window (.flow flex-wrap)."""
     parts = []
-    for i, label in enumerate(("Clinical data", "Upload slide", "Results"), 1):
+    for i, label in enumerate(("Clinical data", "Upload slide", "Results", "Explanation", "Report"), 1):
         cls = "now" if i == current else "done" if i < current else ""
         num = svg_icon("check", 16) if i < current else str(i)
         parts.append(f'<div class="flow-step {cls}"><span class="flow-num">{num}</span>{label}</div>')
