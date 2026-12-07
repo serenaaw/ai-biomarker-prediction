@@ -20,3 +20,6 @@ torchvision==0.27.0+cpu    # results/make_about_numbers.py (parameter counts), u
 
 # results/make_about_numbers.py (metrics), used by QA
 scikit-learn==1.8.0
+
+# QA only (memory measurements in the tests); the app does not import it
+psutil==7.2.2
