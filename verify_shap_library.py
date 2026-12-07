@@ -4,12 +4,12 @@ Does NOT change app.py: app.py is imported read-only from a temporary working co
 database), so the real hospital.db is never opened.
 
 Game being explained (same as app.compute_input_contributions):
-  features : the five clinical features (age, tumour size, grade, lymph nodes, Ki-67)
+  features : the clinical features in config.CLINICAL_FEATURES (4: age, tumour size, grade, lymph nodes)
   absent   : a clinical feature is set to its training mean (z = 0 after normalisation)
   image    : the patient's own image is held fixed in every evaluation; it is not a feature
   value    : predicted-class probability, in percentage points (x100), for subtype / ER / PR / HER2
 
-KernelExplainer: one background row of training means, nsamples=64 (>= 2^5 coalitions, so the
+KernelExplainer: one background row of training means, nsamples=64 (>= 2^n coalitions, so the
 solution is exact). PASS if max |SHAP - app| < 1e-3 points.
 
 Run:  .venv\\Scripts\\python verify_shap_library.py      Output: qa/shap_library_check.txt
@@ -51,6 +51,9 @@ def main():
     with contextlib.redirect_stderr(io.StringIO()):
         import numpy as np, torch, shap
         import app as A
+        # Since app.py was split into modules, these are read from the module that defines them
+        from config import CLINICAL_DISPLAY, CONTRIB_TASKS
+        from inference import _heads_from_embedding
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
 
@@ -58,7 +61,7 @@ def main():
     stats = A.load_clinical_stats()
     if model is None:
         out(f"Model could not be loaded: {err}"); return False
-    names = [A.CLINICAL_DISPLAY[k] for k in A.CLINICAL_FEATURES]
+    names = [CLINICAL_DISPLAY[k] for k in A.CLINICAL_FEATURES]
     out("SHAP library cross-check of the app's input contributions")
     out(f"date: {time.strftime('%Y-%m-%d %H:%M')} | backbone: {A.BACKBONE_NAME} | shap {shap.__version__} | "
         f"torch {torch.__version__}")
@@ -81,19 +84,20 @@ def main():
                 out(f"case {case}: app contributions unavailable"); continue
             emb = torch.mm(torch.as_tensor(np.asarray(res["attn"]), dtype=torch.float32).reshape(1, -1), feats.float())
             z = res["clin_t"].reshape(-1).numpy().astype(np.float64)
-            x = z.reshape(1, -1)                                  # the patient's 5 z-scores
-            background = np.zeros((1, 5))                         # training means
+            n_in = A.NUM_CLINICAL_FEATURES
+            x = z.reshape(1, -1)                                  # the patient's n_in z-scores
+            background = np.zeros((1, n_in))                      # training means
 
             out(f"case {case:2d}: {os.path.basename(path)} ({len(patches)} patches) | clinical "
                 + ", ".join(f"{k}={v}" for k, v in clin.items()))
-            for task in A.CONTRIB_TASKS:
+            for task in CONTRIB_TASKS:
                 idx = res["subtype_idx"] if task == "subtype" else (1 if res[task.lower()] == "Positive" else 0)
 
-                def f(X, task=task, idx=idx):
+                def f(X, task=task, idx=idx, n_in=n_in):
                     X = np.asarray(X, dtype=np.float64)
-                    clin_t = torch.as_tensor(X[:, :5], dtype=torch.float32)
+                    clin_t = torch.as_tensor(X[:, :n_in], dtype=torch.float32)
                     with torch.no_grad():
-                        logits = A._heads_from_embedding(model, emb.expand(len(X), -1), clin_t)[task]
+                        logits = _heads_from_embedding(model, emb.expand(len(X), -1), clin_t)[task]
                         return 100 * torch.softmax(logits, dim=1)[:, idx].double().numpy()
 
                 ex = shap.KernelExplainer(f, background, silent=True)
@@ -109,12 +113,12 @@ def main():
             out()
 
     ok = n_cmp > 0 and worst < TOL
-    out(f"Compared {n_cmp} values ({case} cases x 4 tasks x 5 clinical features).")
+    out(f"Compared {n_cmp} values ({case} cases x 4 tasks x {A.NUM_CLINICAL_FEATURES} clinical features).")
     out(f"Maximum absolute difference: {worst:.3e} percentage points ({worst / 100:.3e} probability)")
     out(f"RESULT: {'PASS' if ok else 'FAIL'} (threshold {TOL} points)")
     out()
     out("The patient's own image is held fixed in every evaluation, exactly as in the app, so only the")
-    out("five clinical features are explained. The 10 cases pair 5 H&E slides with chosen clinical")
+    out(f"{A.N_CLIN_WORD} clinical features are explained. The 10 cases pair 5 H&E slides with chosen clinical")
     out("values; they are not test-set patients.")
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     open(OUT, "w", encoding="utf-8").write("\n".join(lines) + "\n")
