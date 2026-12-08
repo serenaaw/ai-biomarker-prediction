@@ -805,6 +805,12 @@ def _call_gemini(prompt, images=None, response_schema=None):
                 if not text:
                     reason = resp.candidates[0].finish_reason if resp.candidates else "no candidates"
                     raise ValueError(f"empty response (finish_reason={reason})")
+                # Token counts only (never the prompt or the reply); thinking tokens are reported separately
+                um = getattr(resp, "usage_metadata", None)
+                log.info("Gemini usage: model=%s input_tokens=%s output_tokens=%s thinking_tokens=%s "
+                         "total_tokens=%s images=%d", model, getattr(um, "prompt_token_count", None),
+                         getattr(um, "candidates_token_count", None), getattr(um, "thoughts_token_count", None),
+                         getattr(um, "total_token_count", None), len(images or []))
                 return text, model, None
             except Exception as e:
                 status = getattr(e, "code", None)
