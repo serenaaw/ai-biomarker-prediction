@@ -394,6 +394,13 @@ def generate_ai_report(d, gallery=None):
             break
         if attempt == 0:
             retries += 1
+            # task 6: which rules reject the first answer (rule names and counts only; never the text)
+            first_counts = {}
+            for s in STYLES:
+                for p in failed[s].values():
+                    for kind in {kind for kind, _ in p}:
+                        first_counts[kind] = first_counts.get(kind, 0) + 1
+            log.info("AI report first-call rejections per rule (sections): %s", dict(sorted(first_counts.items())))
             kinds = sorted({kind for s in STYLES for p in failed[s].values() for kind, _ in p})
             feedback = ("\n\nYour previous answer broke these rules (" + ", ".join(kinds) + ") in these sections: "
                         + "; ".join(f"{s}.{k}" for s in STYLES for k in failed[s]) + ". Write the whole answer again "
