@@ -21,7 +21,8 @@ PBKDF2-HMAC-SHA256 with a random 16-byte salt: "pbkdf2$<iterations>$<salt hex>$<
 
 --report-role   'clinician' -> PDF shows "Reviewing clinician: <full name>"
                 'other'     -> PDF shows a blank line (default)
---access-role   Case History access: 'doctor' (own cases, default) or 'specialist' (all cases)
+Every account is a doctor account (sees its own cases). Accounts named in ADMIN_USERS see all cases and the
+Admin page; there is no separate access role any more (old "specialist" rows are treated as doctors).
 The full name is printed exactly as typed; nothing (e.g. "Dr.") is added.
 """
 import argparse
@@ -68,7 +69,8 @@ def list_users(conn):
     print(f"{'staff_id':<10} {'full_name':<28} {'report_role':<12} {'access_role':<12} password_format")
     for staff_id, full_name, report_role, role, pwd in rows:
         fmt = "pbkdf2" if (pwd or "").startswith("pbkdf2$") else "OLD unsalted sha256 (upgraded at next login)"
-        print(f"{staff_id:<10} {full_name or '':<28} {report_role or '':<12} {role or '':<12} {fmt}")
+        shown = "doctor" if role in (None, "", "doctor") else f"{role} (treated as doctor)"
+        print(f"{staff_id:<10} {full_name or '':<28} {report_role or '':<12} {shown:<12} {fmt}")
 
 
 def main():
@@ -77,7 +79,6 @@ def main():
     p.add_argument("--staff-id", help="login ID, e.g. UM200")
     p.add_argument("--full-name", help="name printed on the PDF, exactly as typed")
     p.add_argument("--report-role", choices=["clinician", "other"], default="other")
-    p.add_argument("--access-role", choices=["doctor", "specialist"], default="doctor")
     p.add_argument("--set-password", action="store_true", help="change the password of an existing --staff-id (prompts)")
     p.add_argument("--set-report-role", choices=["clinician", "other"],
                    help="change the report role of an existing --staff-id")
@@ -126,13 +127,13 @@ def main():
         if "created_at" in cols:
             conn.execute("INSERT INTO users (staff_id, name, password, role, full_name, report_role, created_at) "
                          "VALUES (?,?,?,?,?,?,?)",
-                         (a.staff_id, name, hash_password(pwd), a.access_role, name, a.report_role,
+                         (a.staff_id, name, hash_password(pwd), "doctor", name, a.report_role,
                           time.strftime("%Y-%m-%d %H:%M")))
         else:
             conn.execute("INSERT INTO users (staff_id, name, password, role, full_name, report_role) VALUES (?,?,?,?,?,?)",
-                         (a.staff_id, name, hash_password(pwd), a.access_role, name, a.report_role))
+                         (a.staff_id, name, hash_password(pwd), "doctor", name, a.report_role))
         conn.commit()
-        print(f"Created {a.staff_id}: full_name={name!r}, report_role={a.report_role}, access_role={a.access_role}")
+        print(f"Created {a.staff_id}: full_name={name!r}, report_role={a.report_role} (doctor account)")
     conn.close()
 
 

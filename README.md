@@ -32,7 +32,7 @@ variable is not set.
 | Secret | Value to use | Meaning |
 |---|---|---|
 | `GEMINI_API_KEY` | your Gemini API key | Key for the AI summary. Without it, the report uses the fixed template. |
-| `ADMIN_USERS` | comma-separated usernames | Accounts with access to the Admin page. Default: nobody. |
+| `ADMIN_USERS` | comma-separated usernames | Admin accounts (matched trimmed, any capitalisation): they see every user's cases in Case History (with an "Uploaded by" column, a filter by user and the stored PDF of any case) and the Admin page. Everyone else sees only their own cases. Default: nobody. |
 | `MAX_SLIDE_MP` | `150` | Upload limit in megapixels. Larger images are refused from the image header, before decoding (keeps peak memory under about 2 GB). Unset: no limit. |
 | `SIGNUP_ENABLED` | `true` or `false` | `false` hides the sign-up option and shows "Registration is closed." Default: `true`. |
 

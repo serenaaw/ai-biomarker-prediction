@@ -167,10 +167,26 @@ LLM_MODEL             = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 FALLBACK_LLM_MODELS   = [m.strip() for m in os.getenv(
     "GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite,gemini-flash-lite-latest").split(",") if m.strip()]
 GEMINI_TIMEOUT_MS     = 40_000        # per call
-GEMINI_RETRY_WAITS    = (2, 5, 10)    # seconds between retries of the same model
+GEMINI_RETRY_WAITS    = (2, 5, 10)    # seconds between retries of the same model (per-minute 429 rate limits only)
 GEMINI_RETRYABLE      = {429, 503}    # rate limit / overloaded; 400/403/404 are not retried
+# Retry policy (overnight task 4): a 429 for a daily / free-tier quota (or a retry delay over 60 s) is never retried on
+# the same model; 503/504 get at most GEMINI_5XX_ATTEMPTS attempts per model with a short wait; all Gemini calls for one
+# report share a GEMINI_TIME_BUDGET_S budget, after which the fixed text is used and AI_SERVICE_NOTE is shown.
+GEMINI_5XX            = {503, 504}
+GEMINI_5XX_ATTEMPTS   = 2
+GEMINI_5XX_WAIT_S     = 2
+GEMINI_DAILY_QUOTA_DELAY_S = 60
+GEMINI_TIME_BUDGET_S  = 45
+GEMINI_MIN_CALL_S     = 3             # no new call is started with less time than this left in the budget
+AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."
+# Narrative wording (overnight task 5): an input may be called "strong" only if its contribution is at least this
+# many percentage points of the predicted-subtype probability
+STRONG_INPUT_MIN_POINTS = 1.0
 # If Gemini is unavailable or its text breaks a rule, template_interpretation() writes the same
 # five-line Interpretation from the same facts; this label marks it as such.
+# Patient Data: grade dropdown has no default; "Not provided" is sent to the model as a missing grade (training mean)
+GRADE_NOT_PROVIDED    = "Not provided"
+GRADE_REQUIRED_MSG    = "Choose a grade, or Not provided if it was not recorded."
 TEMPLATE_SOURCE       = "template (AI summary unavailable)"
 
 log = logging.getLogger("ummc.gemini")

@@ -5,8 +5,9 @@ detailed report, up to 3 patch images. It returns JSON with one string per secti
 checked on its own (validate_section); one whole-call retry; any section still failing falls back to the existing fixed
 text for that section. The prompt text lives in prompts/*.txt and is read at run time.
 """
-import json, os, re
-from config import AI_FORBIDDEN_DRUGS, TEMPLATE_SOURCE, log
+import json, os, re, time
+from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, CLINICAL_DISPLAY, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
+                    STRONG_INPUT_MIN_POINTS, TEMPLATE_SOURCE, log)
 from llm import (_call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
                  nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
@@ -186,6 +187,37 @@ def _has(text, words):
     t = text.lower()
     return any(w.lower() in t for w in words)
 
+_STRONG_RE = re.compile(r"\bstrong(?:er|est|ly)?\b", re.I)
+# words that name each clinical input in the text (CLINICAL_DISPLAY name -> pattern)
+_INPUT_WORDS = {"Age": r"\bage\b", "Tumour size": r"\b(?:tumou?r\s+)?size\b", "Histological grade": r"\bgrade\b",
+                "Lymph nodes": r"\b(?:lymph\s+)?nodes?\b"}
+_POINTS_RE = re.compile(r"\(([+-]?\d+(?:\.\d+)?) points\)")
+
+def input_points(facts):
+    """{input display name: |contribution| in percentage points} from FACTS; inputs not provided count as 0."""
+    c = facts.get("clinical_input_contributions", {})
+    out = {}
+    for group in ("towards_predicted_subtype", "away_from_predicted_subtype", "little_effect", "not_provided"):
+        for item in c.get(group, []):
+            name = next((n for n in CLINICAL_DISPLAY.values() if item.startswith(n)), None)
+            if name:
+                m = _POINTS_RE.search(item)
+                out[name] = abs(float(m.group(1))) if m else 0.0
+    return out
+
+def strong_input_problems(text, facts):
+    """Inputs called 'strong' (strong / stronger / strongest / strongly in the same sentence) whose contribution is below
+    STRONG_INPUT_MIN_POINTS percentage points. Empty list = fine."""
+    pts = input_points(facts)
+    bad = []
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        if not _STRONG_RE.search(sentence):
+            continue
+        for name, pat in _INPUT_WORDS.items():
+            if re.search(pat, sentence, re.I) and pts.get(name, 0.0) < STRONG_INPUT_MIN_POINTS and name not in bad:
+                bad.append(name)
+    return bad
+
 def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     """[(kind, detail)] for one section; [] if it is acceptable. `sentences` = (min, max) or None."""
     text = section_text(value).strip()
@@ -195,6 +227,10 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     unknown = sorted(set(_NUM_RE.findall(_NAME_NUMS_RE.sub(" ", text))) - _allowed_numbers(facts, bank))
     if unknown:
         problems.append(("numbers", "numbers not in FACTS: " + ", ".join(unknown)))
+    weak_strong = strong_input_problems(text, facts)
+    if weak_strong:
+        problems.append(("strong_input", f"called strong but below {STRONG_INPUT_MIN_POINTS:g} percentage point: "
+                         + ", ".join(weak_strong)))
     if _DRUGS_RE.search(text):
         problems.append(("drugs", "drug names: " + ", ".join(sorted({m.lower() for m in _DRUGS_RE.findall(text)}))))
     if _DOSES_RE.search(text):
@@ -317,15 +353,23 @@ def generate_ai_report(d, gallery=None):
     accepted = {s: {} for s in STYLES}
     failed = {s: {} for s in STYLES}
     feedback, model, err, retries = "", None, None, 0
+    deadline = time.monotonic() + GEMINI_TIME_BUDGET_S       # one time budget for every Gemini call of this report
+    service_failed = False                                     # True: some fixed text is there because the service failed
     for attempt in range(2):
+        if attempt and deadline - time.monotonic() < GEMINI_MIN_CALL_S:
+            log.warning("AI report: no time left for the retry (%ds budget); fixed text kept", GEMINI_TIME_BUDGET_S)
+            service_failed, err = True, "time budget exceeded"
+            break
         text, model_used, err = _call_gemini(build_prompt(facts, bank, use_images, feedback),
-                                             images if use_images else None, response_schema=RESPONSE_SCHEMA)
-        if not text and use_images:
+                                             images if use_images else None, response_schema=RESPONSE_SCHEMA,
+                                             deadline=deadline)
+        if not text and use_images and err not in (None, "GEMINI_API_KEY not set", "time budget exceeded"):
             log.warning("AI report call with %d patch images failed (%s); retrying once without images", len(images), err)
             use_images = False
             text, model_used, err = _call_gemini(build_prompt(facts, bank, False, feedback), None,
-                                                 response_schema=RESPONSE_SCHEMA)
+                                                 response_schema=RESPONSE_SCHEMA, deadline=deadline)
         if not text:
+            service_failed = err != "GEMINI_API_KEY not set"
             break
         model = model_used or model
         obj = _parse_json(_strip_emoji(text)) or {}
@@ -350,6 +394,13 @@ def generate_ai_report(d, gallery=None):
             break
         if attempt == 0:
             retries += 1
+            # task 6: which rules reject the first answer (rule names and counts only; never the text)
+            first_counts = {}
+            for s in STYLES:
+                for p in failed[s].values():
+                    for kind in {kind for kind, _ in p}:
+                        first_counts[kind] = first_counts.get(kind, 0) + 1
+            log.info("AI report first-call rejections per rule (sections): %s", dict(sorted(first_counts.items())))
             kinds = sorted({kind for s in STYLES for p in failed[s].values() for kind, _ in p})
             feedback = ("\n\nYour previous answer broke these rules (" + ", ".join(kinds) + ") in these sections: "
                         + "; ".join(f"{s}.{k}" for s in STYLES for k in failed[s]) + ". Write the whole answer again "
@@ -364,8 +415,16 @@ def generate_ai_report(d, gallery=None):
     source = f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"
     summary = {"version": 11, "source": source, "retries": retries, "simple": accepted["simple"],
                "detailed": accepted["detailed"], "rejected": rejected,
+               "service_note": bool(service_failed and any(rejected.values())),
                "violations": {s: {k: [kind for kind, _ in v] for k, v in failed[s].items()} for s in STYLES}}
     return json.dumps(summary, ensure_ascii=False), source, None
+
+def service_note_needed(summary, source, err=None):
+    """True when the report must show AI_SERVICE_NOTE: some or all sections use fixed text because the AI service
+    failed or the time budget ran out (not when the key is missing and not when the text only broke a rule)."""
+    if source == TEMPLATE_SOURCE:
+        return bool(err) and err not in ("GEMINI_API_KEY not set", "all sections rejected")
+    return bool((parse_ai_summary(summary, source) or {}).get("service_note"))
 
 def parse_ai_summary(summary, source):
     """The stored AI report dict, or None (fixed text everywhere) for the template source or old summaries."""

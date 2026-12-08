@@ -40,7 +40,7 @@ def login_card():
         pwd = st.text_input("Password", type="password")
         bc = st.container()
         with bc:
-            if st.button("Login", type="primary", icon=":material/login:", use_container_width=True):
+            if st.button("Login", type="primary", icon=":material/login:", width="stretch"):
                 if not uid or not pwd:
                     st.error("Please enter your Staff ID and Password.")
                     return
@@ -51,7 +51,7 @@ def login_card():
                 else:
                     st.error("Invalid Staff ID or Password. Please try again.")
             if signup_open:
-                if st.button("Create account", type="secondary", use_container_width=True):
+                if st.button("Create account", type="secondary", width="stretch"):
                     st.session_state["auth_view"] = "signup"
                     st.rerun()
             else:   # SIGNUP_ENABLED=false: no sign-up option at all
@@ -71,7 +71,7 @@ def change_password_screen():
             old = st.text_input("Current password", type="password")
             new = st.text_input("New password (at least 8 characters)", type="password")
             rep = st.text_input("Confirm new password", type="password")
-            ok = st.form_submit_button("Change password", type="primary", use_container_width=True)
+            ok = st.form_submit_button("Change password", type="primary", width="stretch")
         if ok:
             if not authenticate(u["staff_id"], old):
                 st.error("Current password is incorrect.")
@@ -89,7 +89,7 @@ def change_password_screen():
                 st.session_state["user"]["must_change_password"] = 0
                 st.toast("Password changed.", icon=":material/check_circle:")
                 st.rerun()
-        if st.button("Log out", use_container_width=True, key="force_pw_logout"):
+        if st.button("Log out", width="stretch", key="force_pw_logout"):
             for k in list(st.session_state.keys()):
                 del st.session_state[k]
             st.rerun()
@@ -105,14 +105,14 @@ def signup_form():
         confirm   = st.text_input("Confirm password", type="password")
         role      = st.selectbox("Role", list(SIGNUP_ROLES))
         st.caption("Role is self-declared.")
-        submitted = st.form_submit_button("Create account", type="primary", use_container_width=True)
+        submitted = st.form_submit_button("Create account", type="primary", width="stretch")
     if submitted:
         ok, msg = create_account(full_name, username, password, confirm, role)
         if ok:
             st.session_state.update(auth_view="login", signup_msg=msg)
             st.rerun()
         st.error(msg)
-    if st.button("Back to login", use_container_width=True):
+    if st.button("Back to login", width="stretch"):
         st.session_state["auth_view"] = "login"
         st.rerun()
 

@@ -204,7 +204,7 @@ These are all for the **old 7-input ResNet-18**, from `03_evaluate_(1) (1).ipynb
 |---|---|---|
 | Login, wrong password, empty fields, SQL-injection strings | WORKS | QA B1–B4 pass. |
 | Sign-up rules (length, match, duplicate, reserved admin names, role list) | WORKS | QA B5–B6. |
-| Roles: doctor sees own cases, specialist sees all | WORKS | QA G1 (doctor 2/2, specialist 20/20). |
+| Roles: doctor sees own cases, specialist sees all (superseded 2026-12-09: the specialist role was removed; ADMIN_USERS see all cases, everyone else their own) | WORKS | QA G1 (doctor 2/2, specialist 20/20). |
 | Admin page and guard | WORKS | QA B9–B11. Admins are listed in `ADMIN_USERS` (`admin_usernames`, line 350). |
 | New case: clinical input | WORKS, with limits | QA C1, C3–C6. Fields are integer-only; age 20–90. Out-of-range typing in a real browser is NOT VERIFIED (C2). |
 | Image upload: bad files | WORKS | QA D3–D10 (clear messages, no prediction). |
@@ -370,7 +370,7 @@ These are all for the **old 7-input ResNet-18**, from `03_evaluate_(1) (1).ipynb
 | 1 | The final report's results (ER 86.8%, PR 86.2%, AUC 0.81) come from an old model that received a label-derived input (`luminal_b_signal` = ER & PR & Ki-67>20%), so they are inflated by label leakage | Report docx; `01_data_prep (2).ipynb`; `03_evaluate` | **High** | Rewrite results and methods around the 5-input models; state the leakage and why it was removed. |
 | 2 | No evaluation of the models the app actually runs is on disk; About/PDF/prompt numbers have no source | `ABOUT_METRICS` line 119, `BACKBONE_PERFORMANCE` line 110 | **High** | Re-run test evaluation for both checkpoints and save metrics, predictions and the split to files. |
 | 3 | Training notebooks for the current checkpoints are missing; `split_ids.json` is missing | `app.py` lines 34–36 reference a missing notebook | **High** | Copy the training notebooks and `split_ids.json` from Google Drive into the project. |
-| 4 | Three accounts still use default passwords; UM123 is specialist and admin | `hospital.db` users | **High** | `create_user.py --staff-id UM123 --set-password` (same for UM124 and UM125), or delete them. |
+| 4 | Three accounts still use default passwords; UM123 is specialist and admin (specialist role removed 2026-12-09) | `hospital.db` users | **High** | `create_user.py --staff-id UM123 --set-password` (same for UM124 and UM125), or delete them. |
 | 5 | Database would not persist on Hugging Face Spaces | `DB_PATH` line 45 | **High** (if deploying) | Read `DB_PATH` from an environment variable; use `/data/hospital.db`. |
 | 6 | Old ResNet-18 and ResNet-50 numbers are below the majority-class baseline for ER/PR; ViT HER2 is below it | `ABOUT_METRICS` | Medium | Say this plainly in the report and viva; lead with AUC. |
 | 7 | Oversampling had no effect in the old training notebook (740 bags, not 1180) | `02_train (4)` cell 31 output | Medium | Confirm whether the new training used the fixed version. |

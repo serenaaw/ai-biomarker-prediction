@@ -149,6 +149,10 @@ _MAIN_CSS = """
 /* About the Model */
 .st-key-report_style [data-testid="stRadio"],.st-key-report_style [data-testid="stRadio"]>div{width:100%!important}
 .upload-note,.upload-note *{font-size:.82rem!important;color:#6B5566!important}
+/* Continue buttons (Slide Diagnosis -> XAI, XAI -> Medical Report): larger, bold call to action */
+[class*="st-key-cta_"] button{min-height:3.4rem!important;border-radius:14px!important}
+[class*="st-key-cta_"] button,[class*="st-key-cta_"] button *{font-size:1.08rem!important;font-weight:700!important}
+[class*="st-key-cta_"]{margin:2px 0 6px}
 .about-chips{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 18px}
 .about-chip{background:#FFFFFF;border:1px solid #F3DCE6;border-radius:999px;padding:6px 14px;font-size:.82rem;color:#4A3645;box-shadow:0 2px 8px rgba(163,29,90,.05)}
 .about-chip b{color:var(--heading)}

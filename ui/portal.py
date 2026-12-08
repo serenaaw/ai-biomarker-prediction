@@ -3,7 +3,7 @@ import json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
-    BACKBONE_NAME, GRADCAM_LAYER, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
+    AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
     TILE_REFUSE_BELOW
 )
 from db import (
@@ -18,7 +18,7 @@ from inference import compute_input_contributions, extract_features, run_inferen
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
-from ai_report import parse_ai_summary
+from ai_report import parse_ai_summary, service_note_needed
 from ui.components import (
     AGE_RANGE, case_flags, create_simple_pdf_report, get_base64, NODES_RANGE, render_flow, render_logo,
     render_receptor_cards, render_subtype_bars, render_subtype_reference, render_summary_strip,
@@ -132,7 +132,7 @@ def main_portal():
             *([("Admin", "Admin", ":material/admin_panel_settings:")] if user_is_admin else []),
         ]:
             is_active = st.session_state["page"] == pg_key
-            st.button(pg_name, key=f"nav_{pg_key}", icon=icon, use_container_width=True,
+            st.button(pg_name, key=f"nav_{pg_key}", icon=icon, width="stretch",
                       type="primary" if is_active else "secondary", on_click=_go_to_page, args=(pg_key,))
 
         st.markdown("---")
@@ -149,11 +149,11 @@ def main_portal():
                         f'<div>Clinical stats not loaded<div class="status-sub">{html.escape(stats_err)}'
                         f'</div></div></div>', unsafe_allow_html=True)
 
-        if st.button("New Case", icon=":material/add_circle:", use_container_width=True):
+        if st.button("New Case", icon=":material/add_circle:", width="stretch"):
             _new_case()
             st.rerun()
 
-        if st.button("Log Out", icon=":material/logout:", use_container_width=True):
+        if st.button("Log Out", icon=":material/logout:", width="stretch"):
             for k in list(st.session_state.keys()):
                 del st.session_state[k]
             st.rerun()
@@ -185,11 +185,13 @@ def main_portal():
                             f'<span class="step-icon">{svg_icon(ic)}</span><span class="step-title">{title}</span>'
                             f'</div><div class="step-text">{text}</div></div>', unsafe_allow_html=True)
                 st.button(f"Open {target}", key=f"step_{num}", icon=":material/arrow_forward:",
-                          use_container_width=True, on_click=_go_to_page, args=(target,))
+                          width="stretch", on_click=_go_to_page, args=(target,))
         st.markdown('<div style="height:14px"></div><div class="page-banner"><div class="page-header">Institutional Case History</div>'
                     '<div class="page-sub">Overview of analysed cases and saved reports.</div></div>',
                     unsafe_allow_html=True)
-        rows = get_history(user.get("role","doctor"), user.get("staff_id",""))
+        # ADMIN_USERS see every user's cases; everyone else (incl. old "specialist" rows) only their own
+        history_admin = is_admin(user)
+        rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
 
         if rows:
             df        = pd.DataFrame(rows)
@@ -229,7 +231,7 @@ def main_portal():
                                       annotations=[dict(text=f"<b>{total}</b><br>cases", x=0.5, y=0.5,
                                                         showarrow=False, font=dict(size=18, color="#5B2A4A"))],
                                       margin=dict(t=10,b=10,l=10,r=10))
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig, width="stretch")
             with c2:
                 st.markdown('<div class="section-title">Recent cases</div>', unsafe_allow_html=True)
                 recent = "".join(
@@ -314,7 +316,7 @@ def main_portal():
                                   yaxis=dict(autorange="reversed"),
                                   legend=dict(orientation="h", y=-0.2),
                                   margin=dict(t=5, b=10, l=10, r=10), bargap=0.35)
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
                 st.caption(f"Model-predicted status across {len(latest)} patients "
                            "(latest case each). Not IHC results.")
 
@@ -323,25 +325,33 @@ def main_portal():
             subtypes = ["All"] + list(df["molecular_subtype"].unique()) if "molecular_subtype" in df else ["All"]
             flt      = st.selectbox("Filter by Subtype:", subtypes)
             disp     = df if flt == "All" else df[df["molecular_subtype"] == flt]
+            if history_admin:                 # admins: filter by the user who uploaded the case
+                who  = st.selectbox("Filter by user:", ["All users"] + sorted(df["uploaded_by"].dropna().unique()))
+                disp = disp if who == "All users" else disp[disp["uploaded_by"] == who]
 
             display_cols = {
                 "patient_id":"Patient ID","age":"Age","tumour_size":"Tumour (mm)",
-                "hist_grade":"Grade","ki67":"Ki-67(%, older cases)","menopausal":"Menopausal",
+                "hist_grade":"Grade","menopausal":"Menopausal",
                 "lymph_nodes":"Lymph Nodes","er_status":"ER","er_prob":"ER Prob.(%)",
                 "pr_status":"PR","pr_prob":"PR Prob.(%)",
                 "her2_status":"HER2","her2_prob":"HER2 Prob.(%)","molecular_subtype":"Subtype",
                 "confidence":"Model Prob.(%)","model_backbone":"Model",
-                "tissue_density":"Tissue Coverage","uploaded_by":"Doctor","created_at":"Date",
+                "tissue_density":"Tissue Coverage","uploaded_by":"Uploaded by" if history_admin else "Doctor",
+                "created_at":"Date",
                 "laterality":"Laterality","family_history":"Family Hx","case_id":"Case ID"
             }
             reports = disp[disp["has_report"] == 1]
             disp = disp.rename(columns=display_cols)
             disp["Report"] = disp["has_report"].map({1: "PDF", 0: "—"})
             disp["Family Hx"] = disp["Family Hx"].map({1: "Yes", 0: "No"}).fillna("No")
+            if "Grade" in disp:         # NULL = "Not provided" at entry; shown as in the PDF, never blank or "None"
+                disp["Grade"] = disp["Grade"].map(
+                    lambda g: GRADE_NOT_PROVIDED if g is None or (isinstance(g, float) and np.isnan(g)) else f"{int(g)}")
             if "Lymph Nodes" in disp:   # stored as "Unknown" when not entered; shown as in the PDF
                 disp["Lymph Nodes"] = disp["Lymph Nodes"].map(lymph_display)
-            # Menopausal status / laterality are no longer collected: kept in the DB, not shown here
-            disp = disp.drop(columns=["prediction_id", "has_report", "Menopausal", "Laterality"], errors="ignore")
+            # Menopausal status, laterality and Ki-67 are no longer collected: kept in the DB (Ki-67 still feeds the
+            # review priority of older cases), not shown here
+            disp = disp.drop(columns=["prediction_id", "has_report", "Menopausal", "Laterality", "ki67"], errors="ignore")
             # Each probability next to its prediction; cases saved before they were recorded stay blank
             cols = [c for c in disp.columns if c not in ("ER Prob.(%)", "PR Prob.(%)", "HER2 Prob.(%)", "Model")]
             for after, col in (("ER", "ER Prob.(%)"), ("PR", "PR Prob.(%)"), ("HER2", "HER2 Prob.(%)"),
@@ -351,7 +361,7 @@ def main_portal():
                     # blank, not "None"; all text, so the column serialises cleanly (no Arrow warning)
                     disp[col] = disp[col].map(lambda v: "" if v is None or (isinstance(v, float) and np.isnan(v))
                                               else (f"{v:g}" if isinstance(v, (int, float)) else str(v)))
-            st.dataframe(disp[cols], use_container_width=True, hide_index=True)
+            st.dataframe(disp[cols], width="stretch", hide_index=True)
 
             st.markdown("#### Re-download Case Report")
             if reports.empty:
@@ -411,11 +421,15 @@ def main_portal():
                 tumour_size = st.number_input("Tumour Size (mm)", min_value=TUMOUR_RANGE[0], max_value=TUMOUR_RANGE[1],
                                               value=25, step=1)
                 hint("mm", *TUMOUR_RANGE)
-                hist_grade  = st.selectbox("Histological Grade (Nottingham)", [1,2,3], index=1,
+                # No default: the user must pick a grade or "Not provided" (sent to the model as missing, i.e. the
+                # training mean, the same path as a missing grade in the data)
+                hist_grade  = st.selectbox("Histological Grade (Nottingham)", [1, 2, 3, GRADE_NOT_PROVIDED],
+                                            index=None, placeholder="Select grade...", key="pd_grade",
                                             format_func=lambda x:{
                                                 1:"Grade 1 — Well differentiated",
                                                 2:"Grade 2 — Moderately differentiated",
-                                                3:"Grade 3 — Poorly differentiated"
+                                                3:"Grade 3 — Poorly differentiated",
+                                                GRADE_NOT_PROVIDED: GRADE_NOT_PROVIDED,
                                             }[x])
                 # Menopausal status and laterality are no longer asked (not model inputs). The DB columns
                 # stay; new records store NULL there and older records keep their values.
@@ -433,18 +447,22 @@ def main_portal():
 
         st.markdown("")
         patient_id = (patient_id or "").strip()
-        if st.button("Save Patient Data", use_container_width=True, type="primary"):
+        if st.button("Save Patient Data", width="stretch", type="primary"):
             if not patient_id:
                 st.error("Please enter a Patient ID. It cannot be blank.")
                 st.stop()
             if patient_id_exists(patient_id):
                 st.error(f"Patient ID {patient_id} is already in use. Please enter a different, unique Patient ID.")
                 st.stop()
+            if hist_grade is None:
+                st.error(GRADE_REQUIRED_MSG)
+                st.stop()
+            grade_value = None if hist_grade == GRADE_NOT_PROVIDED else int(hist_grade)
             _clear_case_state()   # same reset as "New Case": no results from the previous patient survive
             st.session_state.update({
                 "clinical": {
                     "age": float(age), "tumour_size_mm": float(tumour_size),
-                    "hist_grade": float(hist_grade),
+                    "hist_grade": None if grade_value is None else float(grade_value),
                     "lymph_nodes": None if lymph_count is None else float(lymph_count),
                     "ki67": None if ki67 is None else float(ki67),
                 },
@@ -452,7 +470,7 @@ def main_portal():
                 "patient_id_saved":  patient_id,
                 "age_saved":         age,
                 "tumour_saved":      tumour_size,
-                "grade_saved":       hist_grade,
+                "grade_saved":       grade_value,      # None = "Not provided"
                 "menopausal_saved":  None,     # no longer collected
                 "lymph_count_saved": lymph_count,
                 "lymph_saved":       lymph_status(lymph_count),
@@ -610,6 +628,10 @@ def main_portal():
             data = st.session_state["data"]
             flags = case_flags(data)
             render_summary_strip(data, flags)
+            # Continue button directly under the result summary, so it is on screen at 1366x768 without scrolling
+            with st.container(key="cta_xai_top"):
+                st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             if data.get("downscale", 1) > 1:
                 w0, h0 = data["orig_size"]
                 st.warning(f"This slide is {w0:,}×{h0:,} px — too large to load at full resolution "
@@ -619,14 +641,12 @@ def main_portal():
             if data.get("low_tissue"):
                 st.warning(LOW_TISSUE_WARNING)
             render_receptor_cards(data)
-            st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             col_img, col_res = st.columns([1.1, 1])
             with col_img:
                 st.markdown('<div class="magnifier-container">', unsafe_allow_html=True)
                 st.image(data["img"],
                          caption=f"Specimen: {data['file']} (Hover to magnify)",
-                         use_container_width=True)
+                         width="stretch")
                 st.markdown('</div>', unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="heatmap-legend">'
@@ -649,8 +669,9 @@ def main_portal():
                     f'</div>',
                     unsafe_allow_html=True
                 )
-            st.button("Continue to Explanation (XAI)", key="sd_next_xai_bottom", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
+                with st.container(key="cta_xai_bottom"):     # directly under the tissue coverage card
+                    st.button("Continue to Explanation (XAI)", key="sd_next_xai_bottom", icon=":material/arrow_forward:",
+                              type="primary", width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
 
         elif not file:
             st.markdown(
@@ -669,19 +690,20 @@ def main_portal():
         render_flow(4 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
-            st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
+            with st.container(key="cta_report_top"):
+                st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("Medical Report",))
             data = st.session_state["data"]
             c1, c2, c3 = st.columns(3)
             with c1:
-                st.image(data["img"], caption="Input slide", use_container_width=True)
+                st.image(data["img"], caption="Input slide", width="stretch")
                 st.markdown(
                     '<div class="heatmap-legend"><b>Original specimen</b> as uploaded.</div>',
                     unsafe_allow_html=True
                 )
             with c2:
                 st.image(data["attn_map"], caption="MIL attention map (all patches)",
-                         use_container_width=True)
+                         width="stretch")
                 st.markdown(
                     '<div class="heatmap-legend"><b>Attention</b> — each analysed patch coloured by '
                     'its MIL attention weight (min–max scaled): '
@@ -693,7 +715,7 @@ def main_portal():
                 )
             with c3:
                 st.image(data["heatmap"], caption=f"Grad-CAM for '{data['subtype']}' (top patches)",
-                         use_container_width=True)
+                         width="stretch")
                 st.markdown(
                     f'<div class="heatmap-legend"><b>Grad-CAM</b> — gradient of the predicted '
                     f'<b>{data["subtype"]}</b> logit w.r.t. {GRADCAM_LAYER}, on the top '
@@ -714,8 +736,8 @@ def main_portal():
             for col, g in zip(cols, data["gallery"]):
                 with col:
                     st.image(g["patch"],   caption=f"#{g['rank']} attn {g['attn']:.3f}",
-                             use_container_width=True)
-                    st.image(g["overlay"], caption="Grad-CAM", use_container_width=True)
+                             width="stretch")
+                    st.image(g["overlay"], caption="Grad-CAM", width="stretch")
             if data.get("attn_vals"):
                 st.markdown(f"**{attention_share_note(data['attn_vals'])}**")
 
@@ -757,7 +779,7 @@ def main_portal():
                     margin=dict(t=20,b=10,l=10,r=10),
                     showlegend=False
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
                 st.markdown(
                     f'<div class="heatmap-legend">'
                     f'<span style="color:#DC2626;font-weight:600;">■</span> Highest attention (top patch) &nbsp;|&nbsp;'
@@ -765,8 +787,9 @@ def main_portal():
                     f'<span style="color:#C2185B;font-weight:600;">■</span> Lower attention patches</div>',
                     unsafe_allow_html=True
                 )
-            st.button("Continue to Medical Report", key="xai_next_report_bottom", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
+            with st.container(key="cta_report_bottom"):   # directly under the legend line
+                st.button("Continue to Medical Report", key="xai_next_report_bottom", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("Medical Report",))
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Available</strong>'
@@ -832,6 +855,8 @@ def main_portal():
 
             flags = case_flags(data)
             render_summary_strip(data, flags)
+            # task 4: note when fixed text is shown because the AI service failed or ran out of time
+            data["service_note"] = service_note_needed(data["summary"], data.get("summary_source"), data.get("summary_err"))
 
             st.markdown('<div class="section-title">Choose report style</div>', unsafe_allow_html=True)
             with st.container(key="report_style"):
@@ -847,7 +872,7 @@ def main_portal():
             # PDFs are built once per (clinician, summary) and reused on later reruns
             pdf_cache = data.setdefault("_pdf_cache", {})
             detailed_pdf = None
-            detailed_key = ("detailed", doc_name, data["summary"], data.get("summary_source"))
+            detailed_key = ("detailed", doc_name, data["summary"], data.get("summary_source"), data.get("service_note"))
             if data["summary"] and detailed_key in pdf_cache:
                 detailed_pdf = pdf_cache[detailed_key]
             elif data["summary"]:
@@ -867,7 +892,8 @@ def main_portal():
                     family_history=data.get("family_history",False),
                     low_tissue=data.get("low_tissue", False),
                     attn_vals=data.get("attn_vals"),
-                    contributions=data.get("contributions")
+                    contributions=data.get("contributions"),
+                    service_note=data.get("service_note", False)
                 )
                 # Keep a copy in the DB so it can be re-downloaded from Case History
                 # Hash the content, not the bytes (the PDF embeds a timestamp that changes every rerun)
@@ -900,20 +926,20 @@ def main_portal():
                         "Download PDF", data=_simple_pdf,
                         file_name=f"UMMC_Report_{data.get('case_id', data['patient_id'])}_simple.pdf",
                         mime="application/pdf", type="primary", icon=":material/download:",
-                        use_container_width=True, key="dl_simple")
+                        width="stretch", key="dl_simple")
                 elif detailed_pdf:
                     st.download_button(
                         "Download PDF", data=detailed_pdf,
                         file_name=f"UMMC_Report_{data.get('case_id', data['patient_id'])}.pdf",
                         mime="application/pdf", type="primary", icon=":material/download:",
-                        use_container_width=True, key="dl_detailed")
+                        width="stretch", key="dl_detailed")
                 else:
                     st.button("Generate AI summary", type="primary", icon=":material/auto_awesome:",
-                              use_container_width=True, key="gen_summary",
+                              width="stretch", key="gen_summary",
                               on_click=_request_summary, disabled=summary_busy)
             with b2:
                 regen_label = "Regenerate summary" if data["summary"] else "Generate summary"
-                st.button(regen_label, icon=":material/refresh:", use_container_width=True,
+                st.button(regen_label, icon=":material/refresh:", width="stretch",
                           key="regen_summary", on_click=_request_summary, disabled=summary_busy)
 
             # Run a queued request (buttons above are already drawn disabled)
@@ -927,7 +953,10 @@ def main_portal():
 
             # ── Summary status ──
             if data["summary"]:
-                if is_template:
+                if is_template and data.get("service_note"):
+                    st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)} Click Regenerate '
+                                'summary to try again.</div>', unsafe_allow_html=True)
+                elif is_template:
                     st.markdown('<div class="notice notice-warn">AI summary unavailable: Gemini failed or its '
                                 'text broke a report rule, so the Interpretation was written from a fixed '
                                 'template using the same facts. Click Regenerate summary to try again (details '
@@ -939,6 +968,9 @@ def main_portal():
                                 f'{html.escape(data.get("summary_source", "Gemini API"))}'
                                 + (f'; {_kept} section(s) failed a check and use the fixed template' if _kept else '')
                                 + '</div>', unsafe_allow_html=True)
+                    if data.get("service_note"):
+                        st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)}</div>',
+                                    unsafe_allow_html=True)
 
             # ── Preview ──
             meta = (f'<div class="rp-meta"><span><b>Case ID:</b> {html.escape(str(case_key))}</span>'
@@ -947,8 +979,7 @@ def main_portal():
                     f'<span><b>Reviewing clinician:</b> {html.escape(doc_name) if doc_name else "______________"}</span>'
                     f'</div>')
             def _narrative_html(style_):
-                return "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"
-                               + (f'<p style="font-size:.72rem;color:#6B5566;margin-top:-6px;">{html.escape(m)}</p>' if m else "")
+                return "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"   # task 7: no small source line
                                for t, x, m in narrative_sections(data, data["summary"], data.get("summary_source"), style_))
             if style == "simple" and parse_ai_summary(data["summary"], data.get("summary_source")):
                 st.markdown(f'<div class="report-preview">{meta}<h4>REPORT TEXT</h4>{_narrative_html("simple")}</div>',
@@ -961,8 +992,7 @@ def main_portal():
                 st.markdown(f'<div class="report-preview">{meta}{body}</div>', unsafe_allow_html=True)
             elif data["summary"]:
                 items, src = interpretation_items(data, data["summary"], data.get("summary_source"))
-                body = ('<h4>REPORT TEXT</h4>' + _narrative_html("detailed")
-                        + f'<p style="font-size:.78rem;color:#6B5566;">Source: {html.escape(src)}.</p>')
+                body = '<h4>REPORT TEXT</h4>' + _narrative_html("detailed")   # task 7: no "Source:" line
                 st.markdown(f'<div class="report-preview">{meta}{body}'
                             f'<h4>ALSO IN THE PDF</h4><p>Report status, the provisional AI-assisted impression, the '
                             f'summary table with reliability labels, the confirmation and work-up checklist, '
