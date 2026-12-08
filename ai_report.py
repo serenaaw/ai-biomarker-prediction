@@ -5,8 +5,9 @@ detailed report, up to 3 patch images. It returns JSON with one string per secti
 checked on its own (validate_section); one whole-call retry; any section still failing falls back to the existing fixed
 text for that section. The prompt text lives in prompts/*.txt and is read at run time.
 """
-import json, os, re
-from config import AI_FORBIDDEN_DRUGS, TEMPLATE_SOURCE, log
+import json, os, re, time
+from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
+                    TEMPLATE_SOURCE, log)
 from llm import (_call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
                  nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
@@ -317,15 +318,23 @@ def generate_ai_report(d, gallery=None):
     accepted = {s: {} for s in STYLES}
     failed = {s: {} for s in STYLES}
     feedback, model, err, retries = "", None, None, 0
+    deadline = time.monotonic() + GEMINI_TIME_BUDGET_S       # one time budget for every Gemini call of this report
+    service_failed = False                                     # True: some fixed text is there because the service failed
     for attempt in range(2):
+        if attempt and deadline - time.monotonic() < GEMINI_MIN_CALL_S:
+            log.warning("AI report: no time left for the retry (%ds budget); fixed text kept", GEMINI_TIME_BUDGET_S)
+            service_failed, err = True, "time budget exceeded"
+            break
         text, model_used, err = _call_gemini(build_prompt(facts, bank, use_images, feedback),
-                                             images if use_images else None, response_schema=RESPONSE_SCHEMA)
-        if not text and use_images:
+                                             images if use_images else None, response_schema=RESPONSE_SCHEMA,
+                                             deadline=deadline)
+        if not text and use_images and err not in (None, "GEMINI_API_KEY not set", "time budget exceeded"):
             log.warning("AI report call with %d patch images failed (%s); retrying once without images", len(images), err)
             use_images = False
             text, model_used, err = _call_gemini(build_prompt(facts, bank, False, feedback), None,
-                                                 response_schema=RESPONSE_SCHEMA)
+                                                 response_schema=RESPONSE_SCHEMA, deadline=deadline)
         if not text:
+            service_failed = err != "GEMINI_API_KEY not set"
             break
         model = model_used or model
         obj = _parse_json(_strip_emoji(text)) or {}
@@ -364,8 +373,16 @@ def generate_ai_report(d, gallery=None):
     source = f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"
     summary = {"version": 11, "source": source, "retries": retries, "simple": accepted["simple"],
                "detailed": accepted["detailed"], "rejected": rejected,
+               "service_note": bool(service_failed and any(rejected.values())),
                "violations": {s: {k: [kind for kind, _ in v] for k, v in failed[s].items()} for s in STYLES}}
     return json.dumps(summary, ensure_ascii=False), source, None
+
+def service_note_needed(summary, source, err=None):
+    """True when the report must show AI_SERVICE_NOTE: some or all sections use fixed text because the AI service
+    failed or the time budget ran out (not when the key is missing and not when the text only broke a rule)."""
+    if source == TEMPLATE_SOURCE:
+        return bool(err) and err not in ("GEMINI_API_KEY not set", "all sections rejected")
+    return bool((parse_ai_summary(summary, source) or {}).get("service_note"))
 
 def parse_ai_summary(summary, source):
     """The stored AI report dict, or None (fixed text everywhere) for the template source or old summaries."""

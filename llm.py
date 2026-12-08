@@ -3,7 +3,8 @@ import numpy as np
 from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
-    AI_FORBIDDEN_DRUGS, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
+    AI_FORBIDDEN_DRUGS, GEMINI_5XX, GEMINI_5XX_ATTEMPTS, GEMINI_5XX_WAIT_S, GEMINI_DAILY_QUOTA_DELAY_S,
+    GEMINI_MIN_CALL_S, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIME_BUDGET_S, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
     MARKER_INDETERMINATE_BAND, N_CLIN_WORD, PATCH_BLUR_BELOW, PATCH_DARK_BELOW, PATCH_LOW_TISSUE_BELOW,
     PATCH_QUALITY_FLAG, TILE_SAT_THRESHOLD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
@@ -775,24 +776,55 @@ def _strip_emoji(text):
     text = EMOJI_RE.sub("", text)
     return "\n".join(re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.split("\n"))
 
-def _call_gemini(prompt, images=None, response_schema=None):
-    """Try each model in the chain; retry 429/503 with backoff. `images`: optional list of JPEG bytes,
-    sent as image parts before the text prompt. `response_schema`: optional JSON schema (structured output,
-    the reply is JSON). Returns (text, model, last_error)."""
+def _retry_delay_s(message):
+    """Retry delay in seconds that Gemini suggests in an error message ('retryDelay': '59784s' or
+    'retry in 16h36m24.4s'); None if there is none."""
+    m = re.search(r"retryDelay'?\"?\s*:\s*'?\"?(\d+(?:\.\d+)?)s", message)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"retry in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?", message, re.I)
+    if m and any(m.groups()):
+        h, mi, se = (float(x) if x else 0.0 for x in m.groups())
+        return h * 3600 + mi * 60 + se
+    return None
+
+def is_daily_quota(status, message):
+    """True for a 429 that will not clear within a minute: a daily / free-tier quota, or a retry delay over 60 s."""
+    if status != 429:
+        return False
+    delay = _retry_delay_s(message or "")
+    return bool(re.search(r"per ?day|PerDay|free[_ ]tier", message or "", re.I)) or (delay is not None
+                                                                                     and delay > GEMINI_DAILY_QUOTA_DELAY_S)
+
+def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
+    """Try each model in the chain. `images`: optional list of JPEG bytes, sent as image parts before the text prompt.
+    `response_schema`: optional JSON schema (structured output, the reply is JSON). `deadline`: time.monotonic() value
+    after which no new call is started (the report's time budget). Retry policy: a daily / free-tier 429 moves to the
+    next model at once; a per-minute 429 waits GEMINI_RETRY_WAITS; 503/504 get at most GEMINI_5XX_ATTEMPTS attempts per
+    model; timeouts and other errors move to the next model. Returns (text, model, last_error)."""
     api_key = get_setting("GEMINI_API_KEY")   # environment / .env first, then st.secrets
     if not api_key:
         log.error("Gemini call skipped: GEMINI_API_KEY not set in .env")
         return None, None, "GEMINI_API_KEY not set"
     from google import genai   # imported on first use (keeps start-up fast)
-    # SDK retries disabled; retries are handled below so each attempt is logged
-    client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(
-        timeout=GEMINI_TIMEOUT_MS, retry_options=genai.types.HttpRetryOptions(attempts=1),
-    ))
     contents = ([genai.types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in images] + [prompt]
                 if images else prompt)
+    left = lambda: None if deadline is None else deadline - time.monotonic()
     last_err = None
     for model in dict.fromkeys([LLM_MODEL, *FALLBACK_LLM_MODELS]):
+        n_5xx = 0
         for attempt in range(len(GEMINI_RETRY_WAITS) + 1):
+            remaining = left()
+            if remaining is not None and remaining < GEMINI_MIN_CALL_S:
+                log.warning("Gemini call not started: the time budget for this report is used up (%ds)",
+                            GEMINI_TIME_BUDGET_S)
+                return None, None, "time budget exceeded"
+            timeout_ms = GEMINI_TIMEOUT_MS if remaining is None else int(min(GEMINI_TIMEOUT_MS, remaining * 1000))
+            # SDK retries disabled; retries are handled here so each attempt is logged. The timeout never runs past
+            # the report's time budget.
+            client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(
+                timeout=timeout_ms, retry_options=genai.types.HttpRetryOptions(attempts=1),
+            ))
             try:
                 # Generous output limit: "thinking" tokens count towards it
                 resp = client.models.generate_content(
@@ -817,10 +849,22 @@ def _call_gemini(prompt, images=None, response_schema=None):
                 log.warning("Gemini call failed: model=%s attempt=%d exception=%s status=%s message=%s",
                             model, attempt + 1, type(e).__name__, status, e)
                 last_err = f"{model}: {status or type(e).__name__}"
-                if status in GEMINI_RETRYABLE and attempt < len(GEMINI_RETRY_WAITS):
-                    time.sleep(GEMINI_RETRY_WAITS[attempt])
-                    continue
-                break   # 400/403/404, timeouts and other errors: move to the next model
+                if is_daily_quota(status, str(e)):
+                    log.warning("Gemini daily / free-tier quota reached for %s; trying the next model", model)
+                    break
+                if status in GEMINI_5XX:
+                    n_5xx += 1
+                    wait = GEMINI_5XX_WAIT_S
+                elif status in GEMINI_RETRYABLE and attempt < len(GEMINI_RETRY_WAITS):
+                    wait = GEMINI_RETRY_WAITS[attempt]
+                else:
+                    break   # 400/403/404, timeouts and other errors: move to the next model
+                if status in GEMINI_5XX and n_5xx >= GEMINI_5XX_ATTEMPTS:
+                    break
+                remaining = left()
+                if remaining is not None and remaining - wait < GEMINI_MIN_CALL_S:
+                    break   # no time for another attempt on this model
+                time.sleep(wait)
     return None, None, last_err
 
 

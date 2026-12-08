@@ -3,7 +3,7 @@ import json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
-    BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
+    AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
     TILE_REFUSE_BELOW
 )
 from db import (
@@ -18,7 +18,7 @@ from inference import compute_input_contributions, extract_features, run_inferen
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
-from ai_report import parse_ai_summary
+from ai_report import parse_ai_summary, service_note_needed
 from ui.components import (
     AGE_RANGE, case_flags, create_simple_pdf_report, get_base64, NODES_RANGE, render_flow, render_logo,
     render_receptor_cards, render_subtype_bars, render_subtype_reference, render_summary_strip,
@@ -849,6 +849,8 @@ def main_portal():
 
             flags = case_flags(data)
             render_summary_strip(data, flags)
+            # task 4: note when fixed text is shown because the AI service failed or ran out of time
+            data["service_note"] = service_note_needed(data["summary"], data.get("summary_source"), data.get("summary_err"))
 
             st.markdown('<div class="section-title">Choose report style</div>', unsafe_allow_html=True)
             with st.container(key="report_style"):
@@ -864,7 +866,7 @@ def main_portal():
             # PDFs are built once per (clinician, summary) and reused on later reruns
             pdf_cache = data.setdefault("_pdf_cache", {})
             detailed_pdf = None
-            detailed_key = ("detailed", doc_name, data["summary"], data.get("summary_source"))
+            detailed_key = ("detailed", doc_name, data["summary"], data.get("summary_source"), data.get("service_note"))
             if data["summary"] and detailed_key in pdf_cache:
                 detailed_pdf = pdf_cache[detailed_key]
             elif data["summary"]:
@@ -884,7 +886,8 @@ def main_portal():
                     family_history=data.get("family_history",False),
                     low_tissue=data.get("low_tissue", False),
                     attn_vals=data.get("attn_vals"),
-                    contributions=data.get("contributions")
+                    contributions=data.get("contributions"),
+                    service_note=data.get("service_note", False)
                 )
                 # Keep a copy in the DB so it can be re-downloaded from Case History
                 # Hash the content, not the bytes (the PDF embeds a timestamp that changes every rerun)
@@ -944,7 +947,10 @@ def main_portal():
 
             # ── Summary status ──
             if data["summary"]:
-                if is_template:
+                if is_template and data.get("service_note"):
+                    st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)} Click Regenerate '
+                                'summary to try again.</div>', unsafe_allow_html=True)
+                elif is_template:
                     st.markdown('<div class="notice notice-warn">AI summary unavailable: Gemini failed or its '
                                 'text broke a report rule, so the Interpretation was written from a fixed '
                                 'template using the same facts. Click Regenerate summary to try again (details '
@@ -956,6 +962,9 @@ def main_portal():
                                 f'{html.escape(data.get("summary_source", "Gemini API"))}'
                                 + (f'; {_kept} section(s) failed a check and use the fixed template' if _kept else '')
                                 + '</div>', unsafe_allow_html=True)
+                    if data.get("service_note"):
+                        st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)}</div>',
+                                    unsafe_allow_html=True)
 
             # ── Preview ──
             meta = (f'<div class="rp-meta"><span><b>Case ID:</b> {html.escape(str(case_key))}</span>'

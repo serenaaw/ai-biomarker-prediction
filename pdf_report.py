@@ -2,7 +2,7 @@ import os, io, time, logging
 from PIL import Image
 from config import (
     ABOUT_NUMBERS, ABOUT_TASKS, active_metrics, BACKBONE_NAME, CLINICAL_DISPLAY, CONTRIB_CAPTION, her2_caution,
-    LOW_TISSUE_WARNING, N_CLIN_WORD, SUBTYPE_NOT_IMAGE_ONLY, TEMPLATE_SOURCE
+    AI_SERVICE_NOTE, LOW_TISSUE_WARNING, N_CLIN_WORD, SUBTYPE_NOT_IMAGE_ONLY, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
 from llm import (
@@ -311,6 +311,8 @@ class _ReportPDF:
     # ── 4. Interpretation ──
     def interpretation(self, items, source, d):
         self.heading("Interpretation", space=40)
+        if d.get("service_note"):                 # task 4: fixed text used because the AI service failed / timed out
+            self.para(AI_SERVICE_NOTE, size=self._sizes()[0], style="B", h=4.4, color=(140, 85, 0))
         if self.ai_report:
             self.note(f"Source: {source} for the AI-written parts; each part below says whether it is AI-written or "
                       "the fixed template.")
@@ -636,13 +638,14 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
                       patient_id=None, menopausal=None, lymph_nodes=None,
                       laterality=None, family_history=False, summary_source="Gemini API",
                       er_c=None, pr_c=None, her2_c=None, subtype_probs=None, slide_file=None,
-                      low_tissue=False, attn_vals=None, contributions=None):
-    """Detailed A4 report. `menopausal` and `laterality` are accepted for old callers and not printed."""
+                      low_tissue=False, attn_vals=None, contributions=None, service_note=False):
+    """Detailed A4 report. `menopausal` and `laterality` are accepted for old callers and not printed.
+    `service_note`: print AI_SERVICE_NOTE (some sections use fixed text because the AI service was unavailable)."""
     d = dict(case_id=case_id, er=er, pr=pr, her2=her2, subtype=subtype, conf=confidence, density=density,
              gallery=gallery, age=age, tumour_size=tumour_size, hist_grade=hist_grade, ki67=ki67,
              patient_id=patient_id, lymph_nodes=lymph_nodes, family_history=family_history, er_c=er_c,
              pr_c=pr_c, her2_c=her2_c, subtype_probs=subtype_probs, file=slide_file, low_tissue=low_tissue,
-             attn_vals=attn_vals, contributions=contributions)
+             attn_vals=attn_vals, contributions=contributions, service_note=service_note)
     r = _ReportPDF("Detailed report")
     r.ai_report = parse_ai_summary(summary, summary_source)               # None -> fixed text everywhere
     r.case_details(d, clinician)                                          # 1
