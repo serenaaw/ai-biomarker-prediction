@@ -49,7 +49,8 @@ def pathologist_checklist(d):
                "Triple Negative": "ER, PR and HER2 all negative confirmed on IHC (with ISH if HER2 is 2+)"}.get(sub)
     rows = [("Invasive breast carcinoma confirmed on the slide", "[ ] Yes   [ ] No"),
             (f"Histological grade agrees with the grade entered ({int(float(grade))})" if grade not in (None, "")
-             else "Histological grade recorded", "[ ] Yes   [ ] No"),
+             else "Histological grade agrees with the grade entered (not provided; record it from the pathology "
+                  "report)", "[ ] Yes   [ ] No"),
             ("ER and PR IHC concordant with the AI receptor prediction", "[ ] Yes   [ ] No"),
             ("HER2 IHC (with ISH if 2+) concordant with the AI prediction", "[ ] Yes   [ ] No")]
     if pattern:

@@ -3,7 +3,7 @@ import json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
-    BACKBONE_NAME, GRADCAM_LAYER, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
+    BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
     TILE_REFUSE_BELOW
 )
 from db import (
@@ -338,6 +338,9 @@ def main_portal():
             disp = disp.rename(columns=display_cols)
             disp["Report"] = disp["has_report"].map({1: "PDF", 0: "—"})
             disp["Family Hx"] = disp["Family Hx"].map({1: "Yes", 0: "No"}).fillna("No")
+            if "Grade" in disp:         # NULL = "Not provided" at entry; shown as in the PDF, never blank or "None"
+                disp["Grade"] = disp["Grade"].map(
+                    lambda g: GRADE_NOT_PROVIDED if g is None or (isinstance(g, float) and np.isnan(g)) else f"{int(g)}")
             if "Lymph Nodes" in disp:   # stored as "Unknown" when not entered; shown as in the PDF
                 disp["Lymph Nodes"] = disp["Lymph Nodes"].map(lymph_display)
             # Menopausal status, laterality and Ki-67 are no longer collected: kept in the DB (Ki-67 still feeds the
@@ -412,11 +415,15 @@ def main_portal():
                 tumour_size = st.number_input("Tumour Size (mm)", min_value=TUMOUR_RANGE[0], max_value=TUMOUR_RANGE[1],
                                               value=25, step=1)
                 hint("mm", *TUMOUR_RANGE)
-                hist_grade  = st.selectbox("Histological Grade (Nottingham)", [1,2,3], index=1,
+                # No default: the user must pick a grade or "Not provided" (sent to the model as missing, i.e. the
+                # training mean, the same path as a missing grade in the data)
+                hist_grade  = st.selectbox("Histological Grade (Nottingham)", [1, 2, 3, GRADE_NOT_PROVIDED],
+                                            index=None, placeholder="Select grade...", key="pd_grade",
                                             format_func=lambda x:{
                                                 1:"Grade 1 — Well differentiated",
                                                 2:"Grade 2 — Moderately differentiated",
-                                                3:"Grade 3 — Poorly differentiated"
+                                                3:"Grade 3 — Poorly differentiated",
+                                                GRADE_NOT_PROVIDED: GRADE_NOT_PROVIDED,
                                             }[x])
                 # Menopausal status and laterality are no longer asked (not model inputs). The DB columns
                 # stay; new records store NULL there and older records keep their values.
@@ -441,11 +448,15 @@ def main_portal():
             if patient_id_exists(patient_id):
                 st.error(f"Patient ID {patient_id} is already in use. Please enter a different, unique Patient ID.")
                 st.stop()
+            if hist_grade is None:
+                st.error(GRADE_REQUIRED_MSG)
+                st.stop()
+            grade_value = None if hist_grade == GRADE_NOT_PROVIDED else int(hist_grade)
             _clear_case_state()   # same reset as "New Case": no results from the previous patient survive
             st.session_state.update({
                 "clinical": {
                     "age": float(age), "tumour_size_mm": float(tumour_size),
-                    "hist_grade": float(hist_grade),
+                    "hist_grade": None if grade_value is None else float(grade_value),
                     "lymph_nodes": None if lymph_count is None else float(lymph_count),
                     "ki67": None if ki67 is None else float(ki67),
                 },
@@ -453,7 +464,7 @@ def main_portal():
                 "patient_id_saved":  patient_id,
                 "age_saved":         age,
                 "tumour_saved":      tumour_size,
-                "grade_saved":       hist_grade,
+                "grade_saved":       grade_value,      # None = "Not provided"
                 "menopausal_saved":  None,     # no longer collected
                 "lymph_count_saved": lymph_count,
                 "lymph_saved":       lymph_status(lymph_count),

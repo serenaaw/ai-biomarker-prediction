@@ -171,6 +171,9 @@ GEMINI_RETRY_WAITS    = (2, 5, 10)    # seconds between retries of the same mode
 GEMINI_RETRYABLE      = {429, 503}    # rate limit / overloaded; 400/403/404 are not retried
 # If Gemini is unavailable or its text breaks a rule, template_interpretation() writes the same
 # five-line Interpretation from the same facts; this label marks it as such.
+# Patient Data: grade dropdown has no default; "Not provided" is sent to the model as a missing grade (training mean)
+GRADE_NOT_PROVIDED    = "Not provided"
+GRADE_REQUIRED_MSG    = "Choose a grade, or Not provided if it was not recorded."
 TEMPLATE_SOURCE       = "template (AI summary unavailable)"
 
 log = logging.getLogger("ummc.gemini")
