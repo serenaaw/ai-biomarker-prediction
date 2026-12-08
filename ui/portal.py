@@ -973,8 +973,7 @@ def main_portal():
                     f'<span><b>Reviewing clinician:</b> {html.escape(doc_name) if doc_name else "______________"}</span>'
                     f'</div>')
             def _narrative_html(style_):
-                return "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"
-                               + (f'<p style="font-size:.72rem;color:#6B5566;margin-top:-6px;">{html.escape(m)}</p>' if m else "")
+                return "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"   # task 7: no small source line
                                for t, x, m in narrative_sections(data, data["summary"], data.get("summary_source"), style_))
             if style == "simple" and parse_ai_summary(data["summary"], data.get("summary_source")):
                 st.markdown(f'<div class="report-preview">{meta}<h4>REPORT TEXT</h4>{_narrative_html("simple")}</div>',
@@ -987,8 +986,7 @@ def main_portal():
                 st.markdown(f'<div class="report-preview">{meta}{body}</div>', unsafe_allow_html=True)
             elif data["summary"]:
                 items, src = interpretation_items(data, data["summary"], data.get("summary_source"))
-                body = ('<h4>REPORT TEXT</h4>' + _narrative_html("detailed")
-                        + f'<p style="font-size:.78rem;color:#6B5566;">Source: {html.escape(src)}.</p>')
+                body = '<h4>REPORT TEXT</h4>' + _narrative_html("detailed")   # task 7: no "Source:" line
                 st.markdown(f'<div class="report-preview">{meta}{body}'
                             f'<h4>ALSO IN THE PDF</h4><p>Report status, the provisional AI-assisted impression, the '
                             f'summary table with reliability labels, the confirmation and work-up checklist, '
