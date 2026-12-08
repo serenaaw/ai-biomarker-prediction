@@ -8,7 +8,9 @@ from llm import (
     clinical_consistency_flags, marker_status, overall_confidence, parse_interpretation, PROBABILITY_NOTE,
     report_facts, template_interpretation, validation_note
 )
-from pdf_report import _report_flags, create_simple_report, MANAGEMENT_LABEL, NO_ORDERS_NOTE, REPORT_STATUS, workup_rows
+from pdf_report import (_report_flags, create_simple_report, management_items, MANAGEMENT_LABEL, NO_ORDERS_NOTE,
+                        REPORT_STATUS, workup_rows)
+from llm import coverage_flag, receptor_probability_label
 from llm import (discordance, high_risk_features, needs_reliability_explainer, nodes_line, provisional_impression,
                  PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, size_band_line)
 from report_content import SUBTYPE_CONTENT
@@ -89,6 +91,9 @@ def case_flags(data):
                                        data.get("subtype_probs"))
     if data.get("low_tissue"):
         flags = flags + [LOW_TISSUE_WARNING]
+    cov = coverage_flag(data.get("density"))     # report-fixes: optional low-coverage quality flag
+    if cov:
+        flags = flags + [cov]
     return flags
 
 def render_summary_strip(data, flags):
@@ -148,7 +153,8 @@ def simple_report_sections(data):
     rp = facts["receptor_predictions"]
     _, conf_line = overall_confidence(data["subtype"], data.get("conf"), data.get("subtype_probs"))
     summary = [f"Predicted subtype: {facts['predicted_subtype']}; runner-up {facts['runner_up_subtype']}.",
-               *[f"{m}: {r['result']} ({r['probability']}), reliability {r['reliability']}." for m, r in rp.items()],
+               *[f"{m}: {r['result']} {receptor_probability_label(data[m.lower()], data.get(m.lower() + '_c'))}, "
+                 f"reliability {r['reliability']}." for m, r in rp.items()],
                conf_line]
     content = SUBTYPE_CONTENT.get(data["subtype"], {})
     sections = [("Report status", [REPORT_STATUS.replace("Report status: ", "")]),
@@ -172,7 +178,7 @@ def simple_report_sections(data):
         sections.append(("Discordance / uncertainty", dis["reasons"] + [dis["text"]]))
     sections += [
         ("Recommended confirmation and work-up", [f"{item}: {why} [ ] pending" for item, why in workup_rows(data)]),
-        ("Management considerations for the MDT", [MANAGEMENT_LABEL] + content.get("management_considerations", [])
+        ("Management considerations for the MDT", [MANAGEMENT_LABEL] + management_items(data)
          + [NO_ORDERS_NOTE]),
         ("Follow-up", content.get("follow_up", [])),
     ]

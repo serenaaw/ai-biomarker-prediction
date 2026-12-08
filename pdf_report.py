@@ -13,7 +13,16 @@ from llm import (
     PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, RELIABILITY_RULE, report_facts, size_band_line, template_interpretation,
     TEXT_ONLY_SOURCE_NOTE, validation_note
 )
-from report_content import SUBTYPE_CONTENT
+from llm import (confidence_very_low, coverage_flag, receptor_probability_label, TABLE_PROBABILITY_NOTE,
+                 WITHHELD_DESCRIPTION, WITHHELD_MANAGEMENT, withhold_subtype_specific)
+from report_content import COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
+
+def management_items(d):
+    """Management lines for the MDT. If the AI result cannot be relied on (very low confidence, or a discordance
+    other than low confidence alone), only the subtype-independent lines are shown (report-fixes)."""
+    if withhold_subtype_specific(d):
+        return list(COMMON_LOCAL_TREATMENT) + [WITHHELD_MANAGEMENT]
+    return list(SUBTYPE_CONTENT.get(d["subtype"], {}).get("management_considerations", []))
 
 # ── PDF ────────────────────────────────────────────────────────────────────────
 PDF_NAVY, PDF_GREY, PDF_LIGHT = (31, 56, 100), (90, 90, 90), (232, 238, 247)
@@ -208,7 +217,7 @@ class _ReportPDF:
                 row = t.row()
                 row.cell(_latin1(name))
                 row.cell(_latin1(marker_status(d[key], p)), style=self.bold)
-                row.cell("-" if p is None else f"{float(p):.1f}%")
+                row.cell(receptor_probability_label(d[key], p))     # e.g. "94.1% (negative)"
                 row.cell(marker_reliability(key.upper(), p))
         pdf.ln(1.5)
         _, line = overall_confidence(d["subtype"], d.get("conf"), d.get("subtype_probs"))
@@ -216,7 +225,7 @@ class _ReportPDF:
         if flags:
             pdf.ln(1)
             self.callout("Flags to review", flags)
-        self.note(f"{RELIABILITY_RULE} {OVERALL_CONFIDENCE_RULE} {PROBABILITY_NOTE}")
+        self.note(f"{RELIABILITY_RULE} {OVERALL_CONFIDENCE_RULE} {TABLE_PROBABILITY_NOTE}")
 
     # ── 4. Interpretation ──
     def interpretation(self, items, source, d):
@@ -231,7 +240,10 @@ class _ReportPDF:
         if typical:
             self.room(12)
             self.para(f"{d['subtype']} in clinical terms", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-            self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
+            if confidence_very_low(d):          # report-fixes: no subtype description for an indeterminate result
+                self.para(WITHHELD_DESCRIPTION, size=size, h=h)
+            else:
+                self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
             self.pdf.ln(0.5 if self.compact else 0.8)
         for label, body in items:
             self.room(12)
@@ -275,7 +287,7 @@ class _ReportPDF:
 
     # ── 6. Management considerations for the MDT ──
     def management(self, d):
-        items = SUBTYPE_CONTENT.get(d["subtype"], {}).get("management_considerations", [])
+        items = management_items(d)
         size, h = self._sizes()
         self.heading("Management considerations for the MDT", space=34)
         self.para(MANAGEMENT_LABEL, size=8.4, style="B", h=4.0, color=(140, 85, 0))
@@ -449,7 +461,8 @@ def _report_flags(d):
     flags = clinical_consistency_flags(d["subtype"], receptor_surrogate_subtype(d["er"], d["pr"], d["her2"], d.get("ki67")),
                                        d.get("ki67"), d.get("hist_grade"), d.get("er_c"), d.get("pr_c"),
                                        d.get("subtype_probs"))
-    return flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else [])
+    cov = coverage_flag(d.get("density"))       # report-fixes: optional low-coverage quality flag
+    return flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else []) + ([cov] if cov else [])
 
 def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
                       clinician, summary, gallery=None,

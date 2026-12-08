@@ -56,6 +56,8 @@ TILE_TISSUE_FRAC_RELAXED = 0.3
 TILE_MIN_TILES        = 20
 TILE_REFUSE_BELOW     = 5     # fewer tissue tiles than this: no prediction at all
 LOW_TISSUE_WARNING    = "Low tissue content - results may be unreliable."
+# Optional quality flag (report-fixes): tissue coverage below this share of the image (%) is flagged in "Flags to review"
+LOW_COVERAGE_PCT      = 10.0
 TOO_LITTLE_TISSUE_MSG = "Too little tissue found in this image to give a reliable result."
 NO_TISSUE_MSG         = "No tissue detected — every tile is mostly background."
 # Subtype is flagged as indeterminate if the top probability is below this (%)...

@@ -3,7 +3,7 @@ import numpy as np
 from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
-    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LUMINAL_UNDETERMINED,
+    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
     MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
@@ -42,7 +42,9 @@ def clinical_consistency_flags(subtype, surrogate, ki67, hist_grade, er_c=None, 
     if tie:
         flags.append(tie)
     luminal_ok = surrogate == LUMINAL_UNDETERMINED and subtype in ("Luminal A", "Luminal B")
-    if surrogate and surrogate != subtype and not luminal_ok:
+    # report-fixes: with ER or PR indeterminate the receptors cannot "imply" a subtype, so no mismatch is claimed
+    er_pr_indeterminate = any(p is not None and abs(p - 50) <= MARKER_INDETERMINATE_BAND for p in (er_c, pr_c))
+    if surrogate and surrogate != subtype and not luminal_ok and not er_pr_indeterminate:
         flags.append(f"The predicted subtype ({subtype}) disagrees with the subtype implied by the "
                      f"predicted receptor profile ({surrogate}).")
     if ki67 is not None and hist_grade:
@@ -153,6 +155,21 @@ OVERALL_CONFIDENCE_RULE = (f"Overall confidence: very low if the top subtype is 
                            "moderate below 80%, higher from 80%.")
 PROBABILITY_NOTE = ("Probabilities are raw, uncalibrated model outputs for the predicted class, not the chance "
                     "that the prediction is correct.")
+# Receptor table legend (report-fixes): says which class the percentage belongs to
+TABLE_PROBABILITY_NOTE = ("Probability = the model's probability for the class in brackets: the predicted class, or the "
+                          "positive class when the result is indeterminate. Raw, uncalibrated model outputs, not the "
+                          "chance that the result is correct.")
+
+def receptor_probability_label(status, prob):
+    """'94.1% (negative)' for a determinate result (probability of the predicted class); '54.5% (positive)' for an
+    indeterminate one (probability of the positive class). '-' if there is no probability."""
+    if prob is None:
+        return "-"
+    p = float(prob)
+    if marker_status(status, p) == "Indeterminate":
+        pos = p if status == "Positive" else 100 - p
+        return f"{pos:.1f}% (positive)"
+    return f"{p:.1f}% ({str(status).lower()})"
 
 def marker_reliability(task, prob):
     """'higher' / 'moderate' / 'low' for ER, PR or HER2: the test AUC of the deployed model
@@ -200,6 +217,23 @@ def _clinical_values(d):
             "tumour_size":  f"{float(d['tumour_size']):g} mm" if d.get("tumour_size") else None,
             "hist_grade":   f"{int(d['hist_grade'])}" if d.get("hist_grade") else None,
             "lymph_nodes":  ln if ln not in (None, "", "Unknown", "Not provided") else None}
+
+AGREEMENT_NOT_ASSESSABLE_ER_PR = ("ER and/or PR are indeterminate, so receptor agreement with the predicted subtype "
+                                  "cannot be assessed.")
+AGREEMENT_NOT_ASSESSABLE_HER2 = "HER2 is indeterminate, so receptor agreement with the predicted subtype cannot be assessed."
+
+def indeterminate_receptors(d):
+    """Receptors whose probability is within the indeterminate band around 50% (e.g. ['ER', 'PR'])."""
+    return [m for m in ("ER", "PR", "HER2") if marker_status(d.get(m.lower()), d.get(f"{m.lower()}_c")) == "Indeterminate"]
+
+def agreement_not_assessable(d):
+    """The sentence used instead of agree / disagree / imply when a receptor is indeterminate, else None."""
+    ind = indeterminate_receptors(d)
+    if "ER" in ind or "PR" in ind:
+        return AGREEMENT_NOT_ASSESSABLE_ER_PR
+    if "HER2" in ind:
+        return AGREEMENT_NOT_ASSESSABLE_HER2
+    return None
 
 def _receptor_agreement_sentence(subtype, er, pr, her2):
     """receptor_subtype_agreement() as a plain sentence."""
@@ -252,8 +286,11 @@ def report_facts(d):
         "inputs_pushing_away_from_predicted_subtype": away,
         "inputs_with_little_effect": little,
         "inputs_not_provided": not_given,
-        "receptors_versus_subtype": _receptor_agreement_sentence(subtype, d["er"], d["pr"], d["her2"]),
-        "subtype_implied_by_predicted_receptors": surrogate or "not assessable",
+        # report-fixes: an indeterminate receptor -> no agree / disagree / imply wording at all
+        "receptors_versus_subtype": (agreement_not_assessable(d)
+                                     or _receptor_agreement_sentence(subtype, d["er"], d["pr"], d["her2"])),
+        "subtype_implied_by_predicted_receptors": ("not assessable" if agreement_not_assessable(d)
+                                                   else surrogate or "not assessable"),
         # Patient-specific rules (report-richer), computed here, never by Gemini
         "tumour_size_band": size_band_line(d.get("tumour_size")) or "not provided",
         "lymph_nodes": nodes_line(d.get("lymph_nodes")),
@@ -316,7 +353,9 @@ def discordance(d):
     subtypes are close, or overall confidence is low / very low; None otherwise."""
     sub, probs = d["subtype"], d.get("subtype_probs")
     reasons, tests = [], []
-    agr = receptor_subtype_agreement(sub, d.get("er"), d.get("pr"), d.get("her2"))
+    # an indeterminate receptor makes agreement not assessable: no "disagrees" claim (report-fixes)
+    agr = ("not assessable" if agreement_not_assessable(d)
+           else receptor_subtype_agreement(sub, d.get("er"), d.get("pr"), d.get("her2")))
     if agr not in ("agrees", "not assessable"):
         reasons.append(f"The predicted receptors {agr}.")
         tests.append("ER, PR and HER2 by IHC (ISH if HER2 is 2+)")
@@ -348,6 +387,34 @@ def needs_reliability_explainer(d):
         if p is not None and float(p) >= 80 and marker_reliability(k.upper(), p) == "low":
             return True
     return False
+
+# ── report-fixes: withhold subtype-specific text when the AI result cannot be relied on ──
+WITHHELD_MANAGEMENT = ("Subtype-specific considerations are withheld because the AI result is indeterminate; they "
+                       "depend on confirmed ER, PR, HER2 and Ki-67.")
+WITHHELD_DESCRIPTION = "Subtype description withheld (indeterminate result)"
+VERY_LOW = "very low (indeterminate)"
+
+def confidence_very_low(d):
+    return overall_confidence(d["subtype"], d.get("conf"), d.get("subtype_probs"))[0] == VERY_LOW
+
+def withhold_subtype_specific(d):
+    """Management: show only the subtype-independent lines when confidence is very low, or when the discordance box
+    is there for a reason other than low confidence alone (e.g. receptors and subtype disagree). Low confidence
+    alone keeps everything."""
+    if confidence_very_low(d):
+        return True
+    dis = discordance(d)
+    return bool(dis) and any(not r.startswith("Overall confidence is") for r in dis["reasons"])
+
+def coverage_flag(density):
+    """'Low tissue coverage (x%): ...' when the tissue coverage is below LOW_COVERAGE_PCT, else None."""
+    try:
+        v = float(str(density).rstrip("%").strip())
+    except (TypeError, ValueError):
+        return None
+    if v < LOW_COVERAGE_PCT:
+        return f"Low tissue coverage ({v:g}%): the image may not be representative of the tumour."
+    return None
 
 def provisional_impression(d):
     """2-4 lines: subtype, receptor pattern, grade, size band, nodes, overall confidence. Never a diagnosis."""
