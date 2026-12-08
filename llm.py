@@ -271,8 +271,13 @@ def report_facts(d):
     receptors = {}
     for m in ("ER", "PR", "HER2"):
         p = d.get(f"{m.lower()}_c")
-        receptors[m] = {"result": marker_status(d[m.lower()], p),
-                        "probability": "not available" if p is None else f"{float(p):.1f}%",
+        status = marker_status(d[m.lower()], p)
+        # indeterminate: the positive-class probability, the same figure as the receptor table ("42.3% positive")
+        prob = ("not available" if p is None else
+                f"{(float(p) if d[m.lower()] == 'Positive' else 100 - float(p)):.1f}% positive"
+                if status == "Indeterminate" else f"{float(p):.1f}%")
+        receptors[m] = {"result": status,
+                        "probability": prob,
                         "reliability": marker_reliability(m, p)}
     return {
         "predicted_subtype": f"{ranked[0][0]} ({ranked[0][1]:.1f}%)",

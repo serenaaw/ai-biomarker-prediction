@@ -74,5 +74,5 @@ real inputs: the stored subtype probability is matched exactly. Interpretation f
 
 | File | What it shows |
 |---|---|
-| report_fixes_A019like_detailed_page1-4.png, report_fixes_A019like_simple_page1-2.png | TEST-A019LIKE (slide 9.jpg, age 76, 52 mm, grade 3, N+(1-2)): Luminal B 35.88%, very low confidence; ER and PR indeterminate ("cannot be assessed"; table "54.5% (positive)", "42.3% (positive)"); subtype description and subtype-specific management withheld; low tissue coverage flag (5.35%) |
-| report_fixes_A018like_detailed_page1-4.png, report_fixes_A018like_simple_page1-2.png | TEST-A018LIKE (slide 130.jpg, age 39, 45 mm, grade 3, N+(>2)): Triple Negative 91.97%, higher confidence; receptors agree; full description and management; table "96.4% (negative)"; low tissue coverage flag (8.46%) |
+| report_fixes_A019like_detailed_page1-4.png, report_fixes_A019like_simple_page1-2.png | TEST-A019LIKE (slide 9.jpg, age 76, 52 mm, grade 3, N+(1-2)): Luminal B 35.88%, very low confidence; ER and PR indeterminate ("cannot be assessed"; table "54.5% (positive)", "42.3% (positive)"); subtype description and subtype-specific management withheld |
+| report_fixes_A018like_detailed_page1-4.png, report_fixes_A018like_simple_page1-2.png | TEST-A018LIKE (slide 130.jpg, age 39, 45 mm, grade 3, N+(>2)): Triple Negative 91.97%, higher confidence; receptors agree; full description and management; table "96.4% (negative)" |
