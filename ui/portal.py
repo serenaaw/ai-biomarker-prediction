@@ -189,7 +189,9 @@ def main_portal():
         st.markdown('<div style="height:14px"></div><div class="page-banner"><div class="page-header">Institutional Case History</div>'
                     '<div class="page-sub">Overview of analysed cases and saved reports.</div></div>',
                     unsafe_allow_html=True)
-        rows = get_history(user.get("role","doctor"), user.get("staff_id",""))
+        # ADMIN_USERS see every user's cases; everyone else (incl. old "specialist" rows) only their own
+        history_admin = is_admin(user)
+        rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
 
         if rows:
             df        = pd.DataFrame(rows)
@@ -323,6 +325,9 @@ def main_portal():
             subtypes = ["All"] + list(df["molecular_subtype"].unique()) if "molecular_subtype" in df else ["All"]
             flt      = st.selectbox("Filter by Subtype:", subtypes)
             disp     = df if flt == "All" else df[df["molecular_subtype"] == flt]
+            if history_admin:                 # admins: filter by the user who uploaded the case
+                who  = st.selectbox("Filter by user:", ["All users"] + sorted(df["uploaded_by"].dropna().unique()))
+                disp = disp if who == "All users" else disp[disp["uploaded_by"] == who]
 
             display_cols = {
                 "patient_id":"Patient ID","age":"Age","tumour_size":"Tumour (mm)",
@@ -331,7 +336,8 @@ def main_portal():
                 "pr_status":"PR","pr_prob":"PR Prob.(%)",
                 "her2_status":"HER2","her2_prob":"HER2 Prob.(%)","molecular_subtype":"Subtype",
                 "confidence":"Model Prob.(%)","model_backbone":"Model",
-                "tissue_density":"Tissue Coverage","uploaded_by":"Doctor","created_at":"Date",
+                "tissue_density":"Tissue Coverage","uploaded_by":"Uploaded by" if history_admin else "Doctor",
+                "created_at":"Date",
                 "laterality":"Laterality","family_history":"Family Hx","case_id":"Case ID"
             }
             reports = disp[disp["has_report"] == 1]

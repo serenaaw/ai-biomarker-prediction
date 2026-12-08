@@ -172,18 +172,21 @@ def authenticate(staff_id, password):
     return user
 
 SIGNUP_ROLES = {"Clinician": "clinician", "Other": "other"}   # stored in users.report_role; never "admin"
+USERNAME_RE = re.compile(r"[A-Za-z0-9._-]{3,40}")
+USERNAME_RULE = ("Usernames use 3 to 40 plain letters, digits, dots, dashes or underscores (no spaces or other "
+                 "characters).")
 
 def admin_usernames():
     """Usernames (staff IDs) with the admin role, from ADMIN_USERS in .env (comma separated), or
     st.secrets if the variable is not set. Default: nobody. Re-read on every call so a .env change
-    applies on the next rerun."""
-    return {u.strip().lower() for u in get_setting("ADMIN_USERS", "").split(",") if u.strip()}
+    applies on the next rerun. Matched trimmed and case-insensitively."""
+    return {u.strip().casefold() for u in get_setting("ADMIN_USERS", "").split(",") if u.strip()}
 
 def is_admin(user):
     """True only if the logged-in account exists in the DB and its username is in ADMIN_USERS.
     Admin is never stored in the DB and can't be chosen at sign-up."""
     staff_id = ((user or {}).get("staff_id") or "").strip()
-    if not staff_id or staff_id.lower() not in admin_usernames():
+    if not staff_id or staff_id.casefold() not in admin_usernames():
         return False
     conn = get_db()
     try:
@@ -207,9 +210,11 @@ def create_account(full_name, username, password, confirm, role_label):
         return False, "The two passwords do not match."
     if role_label not in SIGNUP_ROLES or str(role_label).strip().lower() == "admin":
         return False, "Please choose a role."
-    if username.lower() in admin_usernames():
-        # Otherwise anyone could register an ADMIN_USERS name that has no account yet
-        return False, "That username is reserved. Please choose another."
+    if not USERNAME_RE.fullmatch(username):
+        # Plain ASCII only, so a look-alike of an ADMIN_USERS name (other alphabets, invisible characters, spaces)
+        # cannot be registered. Admin rights need the exact ADMIN_USERS name (trimmed, any capitalisation); the admin
+        # account can be registered first, and the duplicate check below refuses any second registration of it.
+        return False, USERNAME_RULE
     try:
         conn = get_db()
         try:
@@ -330,9 +335,11 @@ def get_report_pdf(prediction_id):
     conn.close()
     return bytes(row["report_pdf"]) if row and row["report_pdf"] else None
 
-def get_history(role, staff_id):
+def get_history(scope, staff_id):
+    """Case History rows. scope "all" (ADMIN_USERS only; the caller checks is_admin) -> every user's cases; anything
+    else -> only staff_id's own cases. The old "specialist" role no longer widens the scope (treated as a doctor)."""
     conn = get_db()
-    if role == "specialist":
+    if scope == "all":
         rows = conn.execute("""
             SELECT p.patient_id, p.age, p.tumour_size, p.hist_grade, p.ki67,
                    p.menopausal, p.lymph_nodes, p.laterality, p.family_history,
@@ -426,8 +433,8 @@ def admin_users_df():
     return pd.DataFrame([{
         "username":   r["staff_id"],
         "full_name":  r["full_name"],
-        "role":       "admin" if r["staff_id"].lower() in admins
+        "role":       "admin" if r["staff_id"].casefold() in admins
                       else ("clinician" if r["report_role"] == "clinician" else "other"),
-        "case_history_access": "all cases" if r["role"] == "specialist" else "own cases",
+        "case_history_access": "all cases" if r["staff_id"].casefold() in admins else "own cases",
         "created_at": r["created_at"],
     } for r in rows], columns=["username", "full_name", "role", "case_history_access", "created_at"])
