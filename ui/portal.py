@@ -622,6 +622,10 @@ def main_portal():
             data = st.session_state["data"]
             flags = case_flags(data)
             render_summary_strip(data, flags)
+            # Continue button directly under the result summary, so it is on screen at 1366x768 without scrolling
+            with st.container(key="cta_xai_top"):
+                st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             if data.get("downscale", 1) > 1:
                 w0, h0 = data["orig_size"]
                 st.warning(f"This slide is {w0:,}×{h0:,} px — too large to load at full resolution "
@@ -631,8 +635,6 @@ def main_portal():
             if data.get("low_tissue"):
                 st.warning(LOW_TISSUE_WARNING)
             render_receptor_cards(data)
-            st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             col_img, col_res = st.columns([1.1, 1])
             with col_img:
                 st.markdown('<div class="magnifier-container">', unsafe_allow_html=True)
@@ -661,8 +663,9 @@ def main_portal():
                     f'</div>',
                     unsafe_allow_html=True
                 )
-            st.button("Continue to Explanation (XAI)", key="sd_next_xai_bottom", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
+                with st.container(key="cta_xai_bottom"):     # directly under the tissue coverage card
+                    st.button("Continue to Explanation (XAI)", key="sd_next_xai_bottom", icon=":material/arrow_forward:",
+                              type="primary", width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
 
         elif not file:
             st.markdown(
@@ -681,8 +684,9 @@ def main_portal():
         render_flow(4 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
-            st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
+            with st.container(key="cta_report_top"):
+                st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("Medical Report",))
             data = st.session_state["data"]
             c1, c2, c3 = st.columns(3)
             with c1:
@@ -777,8 +781,9 @@ def main_portal():
                     f'<span style="color:#C2185B;font-weight:600;">■</span> Lower attention patches</div>',
                     unsafe_allow_html=True
                 )
-            st.button("Continue to Medical Report", key="xai_next_report_bottom", icon=":material/arrow_forward:",
-                      width="stretch", on_click=_go_to_page, args=("Medical Report",))
+            with st.container(key="cta_report_bottom"):   # directly under the legend line
+                st.button("Continue to Medical Report", key="xai_next_report_bottom", icon=":material/arrow_forward:",
+                          type="primary", width="stretch", on_click=_go_to_page, args=("Medical Report",))
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Available</strong>'
