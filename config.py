@@ -57,7 +57,7 @@ TILE_MIN_TILES        = 20
 TILE_REFUSE_BELOW     = 5     # fewer tissue tiles than this: no prediction at all
 LOW_TISSUE_WARNING    = "Low tissue content - results may be unreliable."
 # Optional quality flag (report-fixes): tissue coverage below this share of the image (%) is flagged in "Flags to review"
-LOW_COVERAGE_PCT      = 10.0
+LOW_COVERAGE_PCT      = 2.0   # whole slides sit at 2.5-9.2%; only blank or near-empty images trigger it
 TOO_LITTLE_TISSUE_MSG = "Too little tissue found in this image to give a reliable result."
 NO_TISSUE_MSG         = "No tissue detected — every tile is mostly background."
 # Subtype is flagged as indeterminate if the top probability is below this (%)...
@@ -149,7 +149,7 @@ CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical featur
                     "Shows reliance, not causation.")
 
 # Bump when the summary prompt changes: cached summaries from older versions are regenerated
-SUMMARY_PROMPT_VERSION = 9   # v9 report-richer: Gemini writes only Narrative + Patch description; v3 contributions; v4 coverage/Ki-67/no-restating; v5 staging ban; v6 two-sentence
+SUMMARY_PROMPT_VERSION = 10  # v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
                              # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
                              # v8 Gemini also sees the top 3 attention patches and adds a patch description
                              # and a general management context (word filter removed)
@@ -170,3 +170,9 @@ if not log.handlers:
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     log.addHandler(_h)
     log.setLevel(logging.INFO)
+
+# Specific drug names the AI-written report text must never contain (drug CLASSES are allowed). Add names here.
+AI_FORBIDDEN_DRUGS = ("tamoxifen", "letrozole", "anastrozole", "exemestane", "fulvestrant", "trastuzumab", "pertuzumab",
+                      "paclitaxel", "docetaxel", "doxorubicin", "cyclophosphamide", "capecitabine", "olaparib",
+                      "pembrolizumab", "palbociclib", "ribociclib", "abemaciclib", "carboplatin", "epirubicin",
+                      "trastuzumab deruxtecan", "neratinib", "lapatinib", "goserelin", "talazoparib", "atezolizumab")

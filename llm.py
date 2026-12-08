@@ -3,7 +3,7 @@ import numpy as np
 from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
-    GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
+    AI_FORBIDDEN_DRUGS, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
     MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
@@ -271,8 +271,13 @@ def report_facts(d):
     receptors = {}
     for m in ("ER", "PR", "HER2"):
         p = d.get(f"{m.lower()}_c")
-        receptors[m] = {"result": marker_status(d[m.lower()], p),
-                        "probability": "not available" if p is None else f"{float(p):.1f}%",
+        status = marker_status(d[m.lower()], p)
+        # indeterminate: the positive-class probability, the same figure as the receptor table ("42.3% positive")
+        prob = ("not available" if p is None else
+                f"{(float(p) if d[m.lower()] == 'Positive' else 100 - float(p)):.1f}% positive"
+                if status == "Indeterminate" else f"{float(p):.1f}%")
+        receptors[m] = {"result": status,
+                        "probability": prob,
                         "reliability": marker_reliability(m, p)}
     return {
         "predicted_subtype": f"{ranked[0][0]} ({ranked[0][1]:.1f}%)",
@@ -532,9 +537,7 @@ def _unknown_numbers(text, facts):
     return sorted(set(_NUM_RE.findall(_NAME_NUMS_RE.sub(" ", text))) - allowed)
 
 # Specific drug names are not allowed in the AI text (drug CLASSES such as endocrine therapy are)
-BANNED_DRUG_NAMES = ("tamoxifen", "letrozole", "anastrozole", "exemestane", "fulvestrant", "trastuzumab", "pertuzumab",
-                     "paclitaxel", "docetaxel", "doxorubicin", "cyclophosphamide", "capecitabine", "olaparib",
-                     "pembrolizumab", "palbociclib", "ribociclib", "abemaciclib")
+BANNED_DRUG_NAMES = AI_FORBIDDEN_DRUGS   # the list lives in config.py (easy to extend)
 _DRUG_RE = re.compile(r"\b(" + "|".join(BANNED_DRUG_NAMES) + r")\b", re.I)
 
 def _drug_names(text):
@@ -670,42 +673,19 @@ def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
                         er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
                         menopausal=None, lymph_nodes=None, family_history=False,
                         subtype_probs=None, n_patches=None, attn_vals=None, contributions=None, gallery=None):
-    """Section 3 (Interpretation) of the detailed report: (text, source, error).
-    Gemini writes it from report_facts and the top AI_PATCHES_FOR_GEMINI attention patches (from `gallery`).
-    If the call with images fails, it is retried once without images. An answer with the wrong structure,
-    without the fixed last sentence, or with numbers not in the facts is regenerated once; if it fails again,
-    or every call fails, the fixed template is used. Only rule categories are logged, never the generated
-    text. menopausal / n_patches etc. are accepted for old callers."""
+    """AI-written narrative sections for both reports (ai_report.py): (summary, source, error).
+    One Gemini call (JSON, both styles) from FACTS + the reviewed CONTENT_BANK (+ up to 3 patches); every section is
+    checked; one whole-call retry; sections still failing keep their fixed text. If no section is usable, or Gemini is
+    unavailable, the fixed template is returned with TEMPLATE_SOURCE, as before. Only rule categories are logged,
+    never the generated text. menopausal / n_patches etc. are accepted for old callers."""
+    from ai_report import generate_ai_report          # imported here: ai_report imports this module
     d = dict(er=er, pr=pr, her2=her2, subtype=subtype, conf=confidence, ki67=ki67, er_c=er_c, pr_c=pr_c,
              her2_c=her2_c, age=age, tumour_size=tumour_size, hist_grade=hist_grade, lymph_nodes=lymph_nodes,
-             subtype_probs=subtype_probs, contributions=contributions)
-    facts = report_facts(d)
-    template = template_interpretation(facts)
-    images = gemini_patch_jpegs(gallery)
-    use_images, extra, problems = bool(images), "", []
-    for attempt in range(2):
-        text, model, err = _call_gemini(_interpretation_prompt(facts, use_images) + extra,
-                                        images if use_images else None)
-        if not text and use_images:
-            log.warning("Gemini call with %d patch images failed (%s); retrying once without images", len(images), err)
-            use_images = False
-            text, model, err = _call_gemini(_interpretation_prompt(facts, False) + extra)
-        if not text:
-            log.error("All Gemini models failed; using template interpretation (last error: %s)", err)
-            return template, TEMPLATE_SOURCE, err
-        text = _strip_emoji(text).strip()
-        if not use_images:
-            text = _with_fixed_patch_line(text)
-        problems = _interpretation_problems(text, facts)
-        if not problems:
-            return text, (f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"), None
-        log.warning("Gemini output (%s) rejected (%s)%s", model, ", ".join(k for k, _ in problems),
-                    "; regenerating once" if attempt == 0 else "")
-        extra = ("\n\nYour previous answer was rejected because " + "; and ".join(p for _, p in problems)
-                 + ". Write it again and follow every rule.")
-    log.error("Regenerated output still broke the rules (%s); using template interpretation",
-              ", ".join(k for k, _ in problems))
-    return template, TEMPLATE_SOURCE, "output rejected: " + ", ".join(k for k, _ in problems)
+             subtype_probs=subtype_probs, contributions=contributions, density=density)
+    summary, source, err = generate_ai_report(d, gallery)
+    if summary is None:
+        return template_interpretation(report_facts(d)), TEMPLATE_SOURCE, err
+    return summary, source, None
 
 # Emoji / pictographs (incl. variation selectors, ZWJ, keycaps, tag sequences). Arrows,
 # dashes and maths symbols are left alone; the PDF's _latin1 handles those.
@@ -719,9 +699,10 @@ def _strip_emoji(text):
     text = EMOJI_RE.sub("", text)
     return "\n".join(re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.split("\n"))
 
-def _call_gemini(prompt, images=None):
+def _call_gemini(prompt, images=None, response_schema=None):
     """Try each model in the chain; retry 429/503 with backoff. `images`: optional list of JPEG bytes,
-    sent as image parts before the text prompt. Returns (text, model, last_error)."""
+    sent as image parts before the text prompt. `response_schema`: optional JSON schema (structured output,
+    the reply is JSON). Returns (text, model, last_error)."""
     api_key = get_setting("GEMINI_API_KEY")   # environment / .env first, then st.secrets
     if not api_key:
         log.error("Gemini call skipped: GEMINI_API_KEY not set in .env")
@@ -740,7 +721,9 @@ def _call_gemini(prompt, images=None):
                 # Generous output limit: "thinking" tokens count towards it
                 resp = client.models.generate_content(
                     model=model, contents=contents,
-                    config={"max_output_tokens": 8192},
+                    config=({"max_output_tokens": 8192} if response_schema is None else
+                            {"max_output_tokens": 8192, "response_mime_type": "application/json",
+                             "response_schema": response_schema}),
                 )
                 text = (resp.text or "").strip()
                 if not text:
