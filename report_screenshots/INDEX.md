@@ -76,3 +76,16 @@ real inputs: the stored subtype probability is matched exactly. Interpretation f
 |---|---|
 | report_fixes_A019like_detailed_page1-4.png, report_fixes_A019like_simple_page1-2.png | TEST-A019LIKE (slide 9.jpg, age 76, 52 mm, grade 3, N+(1-2)): Luminal B 35.88%, very low confidence; ER and PR indeterminate ("cannot be assessed"; table "54.5% (positive)", "42.3% (positive)"); subtype description and subtype-specific management withheld |
 | report_fixes_A018like_detailed_page1-4.png, report_fixes_A018like_simple_page1-2.png | TEST-A018LIKE (slide 130.jpg, age 39, 45 mm, grade 3, N+(>2)): Triple Negative 91.97%, higher confidence; receptors agree; full description and management; table "96.4% (negative)" |
+
+## AI-written report sections (2026-12-08)
+
+Rendered at 150 dpi from PDFs built by the app's own code (4-input ViT-S/16), same two fictional cases as above.
+The narrative sections come from a FAKE Gemini JSON answer (no API call) that went through the app's real validators:
+every section accepted on the first call. Each AI section carries the line "AI-written from computed facts and the
+reviewed content bank; not validated for histopathology; not a diagnosis". Checked: no text outside the page, every AI
+section present in full, detailed 4 pages and simple 2 pages.
+
+| File | What it shows |
+|---|---|
+| ai_report_tn_confident_detailed_page1-4.png, ai_report_tn_confident_simple_page1-2.png | TEST-GOLD-TN (slide 130.jpg, age 39, 45 mm, grade 3, N+(>2)): Triple Negative 91.97%, higher confidence; AI impression and MDT summary near the top; AI patch description and "For this patient" work-up bullets (detailed) |
+| ai_report_luminal_very_low_detailed_page1-4.png, ai_report_luminal_very_low_simple_page1-2.png | TEST-GOLD-LUM (slide 9.jpg, age 76, 52 mm, grade 3, N+(1-2)): Luminal B 35.88%, very low and discordant; AI text never presents the subtype as likely; generic management; AI discordance explanation above the fixed box; subtype description withheld |

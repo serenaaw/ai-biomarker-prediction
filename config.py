@@ -149,7 +149,7 @@ CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical featur
                     "Shows reliance, not causation.")
 
 # Bump when the summary prompt changes: cached summaries from older versions are regenerated
-SUMMARY_PROMPT_VERSION = 9   # v9 report-richer: Gemini writes only Narrative + Patch description; v3 contributions; v4 coverage/Ki-67/no-restating; v5 staging ban; v6 two-sentence
+SUMMARY_PROMPT_VERSION = 10  # v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
                              # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
                              # v8 Gemini also sees the top 3 attention patches and adds a patch description
                              # and a general management context (word filter removed)
@@ -170,3 +170,9 @@ if not log.handlers:
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     log.addHandler(_h)
     log.setLevel(logging.INFO)
+
+# Specific drug names the AI-written report text must never contain (drug CLASSES are allowed). Add names here.
+AI_FORBIDDEN_DRUGS = ("tamoxifen", "letrozole", "anastrozole", "exemestane", "fulvestrant", "trastuzumab", "pertuzumab",
+                      "paclitaxel", "docetaxel", "doxorubicin", "cyclophosphamide", "capecitabine", "olaparib",
+                      "pembrolizumab", "palbociclib", "ribociclib", "abemaciclib", "carboplatin", "epirubicin",
+                      "trastuzumab deruxtecan", "neratinib", "lapatinib", "goserelin", "talazoparib", "atezolizumab")

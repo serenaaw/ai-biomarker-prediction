@@ -1,0 +1,19 @@
+STYLE: simple report (at most 2 pages), about half the length of the detailed report.
+Write 1 to 3 short sentences per section, specific to this patient.
+mdt_summary: 3 short lines (one per line): the provisional AI-assisted impression, how sure it is, and the
+most important test to confirm next.
+Do not write patch_description or workup_rationale (the simple report has no patches).
+discordance_explanation: only if FACTS says discordant or very_low_confidence is true; otherwise leave it out.
+
+# Machine-read limits (characters per section). The app rejects a section above its limit.
+LIMIT mdt_summary 300
+LIMIT impression 240
+LIMIT what_was_predicted 260
+LIMIT confidence_reasoning 260
+LIMIT image_vs_clinical 220
+LIMIT clinical_inputs 260
+LIMIT receptor_subtype_agreement 220
+LIMIT patient_risk_features 220
+LIMIT discordance_explanation 240
+LIMIT management_discussion 320
+LIMIT follow_up_plan 260

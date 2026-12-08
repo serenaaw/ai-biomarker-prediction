@@ -16,6 +16,9 @@ from llm import (
 from llm import (confidence_very_low, coverage_flag, receptor_probability_label, TABLE_PROBABILITY_NOTE,
                  WITHHELD_DESCRIPTION, WITHHELD_MANAGEMENT, withhold_subtype_specific)
 from report_content import COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
+from ai_report import AI_SOURCE_LINE, ai_section, FIXED_LINE, parse_ai_summary, REJECTED_LINE
+# Interpretation lines (fixed template order) and the AI sections that replace them
+INTERP_KEYS = ("what_was_predicted", "confidence_reasoning", "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement")
 
 def management_items(d):
     """Management lines for the MDT. If the AI result cannot be relied on (very low confidence, or a discordance
@@ -68,6 +71,8 @@ class _ReportPDF:
     def __init__(self, subtitle, compact=False):
         from fpdf import FPDF, FontFace   # imported on first use (keeps start-up fast)
         self.compact = compact            # simple report: tighter spacing, short bullets
+        self.style = "simple" if compact else "detailed"
+        self.ai_report = None             # AI report dict (ai_report.py) or None = fixed text
         self.M = 10 if compact else 12
 
         class _FooterPDF(FPDF):
@@ -180,14 +185,33 @@ class _ReportPDF:
         self.note("* Tissue coverage = share of the slide image detected as tissue; an image-quality check only. "
                   "BRCA family history is context only and is not a model input.")
 
-    # ── 2. Provisional AI-assisted impression ──
+    # ── AI-written sections (ai_report.py): text + a small source line per section ──
+    def ai(self, key):
+        """(text, status) of one narrative section for this report style; (None, None) = fixed text, no marker."""
+        return ai_section(self.ai_report, self.style, key)
+
+    def mark(self, status):
+        """Source line under a narrative section, only when an AI report exists for this case."""
+        if self.ai_report:
+            self.note({"ai": AI_SOURCE_LINE, "rejected": REJECTED_LINE}.get(status, FIXED_LINE), size=6.8)
+
+    # ── 2. Provisional AI-assisted impression (+ MDT summary when AI-written) ──
     def impression(self, d):
         pdf = self.pdf
         self.heading(PROVISIONAL_LABEL, space=30)
+        text, status = self.ai("impression")
         pdf.set_fill_color(*PDF_LIGHT); pdf.set_draw_color(*PDF_NAVY)
         pdf.set_font("Helvetica", "", 9 if not self.compact else 8.6)
-        pdf.multi_cell(0, 4.6 if not self.compact else 4.2, _latin1("\n".join(provisional_impression(d))), border=1,
-                       fill=True, align="L", padding=(1.2, 2, 1.2, 2), new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, 4.6 if not self.compact else 4.2, _latin1(text or "\n".join(provisional_impression(d))),
+                       border=1, fill=True, align="L", padding=(1.2, 2, 1.2, 2), new_x="LMARGIN", new_y="NEXT")
+        self.mark(status)
+        mdt, mstatus = self.ai("mdt_summary")
+        if mdt:                                   # AI only: there is no fixed MDT summary
+            size, h = self._sizes()
+            self.room(14)
+            self.para("MDT summary", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.para(mdt, size=size, h=h)
+            self.mark(mstatus)
 
     # ── 3. Summary table ──
     def summary_box(self, d, flags):
@@ -230,10 +254,11 @@ class _ReportPDF:
     # ── 4. Interpretation ──
     def interpretation(self, items, source, d):
         self.heading("Interpretation", space=40)
-        self.note(f"Source: {source}. {interpretation_basis(items, source)}")
-        disclaimer = ai_disclaimer(items, source)
-        if disclaimer:
-            self.para("Note: " + disclaimer, size=8, style="B", h=3.9, color=PDF_GREY)
+        if self.ai_report:
+            self.note(f"Source: {source} for the AI-written parts; each part below says whether it is AI-written or "
+                      "the fixed template.")
+        else:
+            self.note(f"Source: {source}. Written only from facts computed by the software; no images were used.")
         self.pdf.ln(0.5)
         size, h = self._sizes()
         typical = SUBTYPE_CONTENT.get(d["subtype"], {}).get("typical_features", [])
@@ -245,24 +270,43 @@ class _ReportPDF:
             else:
                 self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
             self.pdf.ln(0.5 if self.compact else 0.8)
-        for label, body in items:
+        for (label, body), key in zip(items, INTERP_KEYS):
+            text, status = self.ai(key)
             self.room(12)
-            self.para(label + (" (AI-written)" if label in AI_EXTRA_LABELS else ""), size=size, style="B",
-                      h=h + 0.2, color=PDF_NAVY)
-            self.para(body, size=size, h=h)
+            self.para(label, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.para(text or body, size=size, h=h)
+            self.mark(status)
             self.pdf.ln(0.5 if self.compact else 0.8)
-        # Patient-specific rules (computed, never by Gemini)
-        lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
-        hr = high_risk_features(d)
-        if hr:
-            lines.append("High-risk features present: " + "; ".join(hr) + ".")
+        if self.style == "detailed":
+            patch, pstatus = self.ai("patch_description")
+            if patch:                             # AI only (needs the patch images)
+                self.room(12)
+                self.para("Patch description", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+                self.para(patch, size=size, h=h)
+                self.mark(pstatus)
+                self.pdf.ln(0.8)
+        # Patient-specific features: AI text, or the rules computed by the software
+        text, status = self.ai("patient_risk_features")
         self.room(12)
         self.para("Patient-specific features", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-        self.bullets(lines, size=size, h=h)
+        if text:
+            self.para(text, size=size, h=h)
+        else:
+            lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
+            hr = high_risk_features(d)
+            if hr:
+                lines.append("High-risk features present: " + "; ".join(hr) + ".")
+            self.bullets(lines, size=size, h=h)
+        self.mark(status)
         if needs_reliability_explainer(d):
             self.note(RELIABILITY_EXPLAINER)
         dis = discordance(d)
         if dis:
+            text, status = self.ai("discordance_explanation")
+            if text:                              # AI explanation above the fixed box
+                self.pdf.ln(0.5)
+                self.para(text, size=size, h=h)
+                self.mark(status)
             self.pdf.ln(1)
             self.callout("Discordance / uncertainty", dis["reasons"] + [dis["text"]],
                          fill=(253, 232, 232), edge=(198, 40, 40), ink=(150, 20, 20))
@@ -284,6 +328,15 @@ class _ReportPDF:
                 row = t.row()
                 row.cell(_latin1(item), style=self.bold); row.cell(_latin1(why))
                 row.cell("[ ] pending"); row.cell("")
+        if self.style == "detailed":
+            rat, status = self.ai("workup_rationale")
+            if rat:                               # AI only: why each item matters for this patient
+                size, h = self._sizes()
+                self.pdf.ln(1)
+                self.para("For this patient", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+                self.bullets([f"{x.get('item', '')}: {x.get('for_this_patient', '')}" for x in rat
+                              if isinstance(x, dict) and x.get("for_this_patient")], size=8.6, h=4.1)
+                self.mark(status)
 
     # ── 6. Management considerations for the MDT ──
     def management(self, d):
@@ -291,7 +344,12 @@ class _ReportPDF:
         size, h = self._sizes()
         self.heading("Management considerations for the MDT", space=34)
         self.para(MANAGEMENT_LABEL, size=8.4, style="B", h=4.0, color=(140, 85, 0))
-        self.bullets(items, size=size, h=h)
+        text, status = self.ai("management_discussion")
+        if text:
+            self.para(text, size=size, h=h)
+        else:
+            self.bullets(items, size=size, h=h)
+        self.mark(status)
         self.note(NO_ORDERS_NOTE)
 
     # ── 7. Follow-up ──
@@ -299,7 +357,12 @@ class _ReportPDF:
         items = SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])
         size, h = self._sizes()
         self.heading("Follow-up", space=26)
-        self.bullets(items, size=size, h=h)
+        text, status = self.ai("follow_up_plan")
+        if text:
+            self.para(text, size=size, h=h)
+        else:
+            self.bullets(items, size=size, h=h)
+        self.mark(status)
 
     # ── 8a. What the model looked at (detailed only) ──
     def patches(self, d):
@@ -429,33 +492,51 @@ class _ReportPDF:
     def output(self):
         return bytes(self.pdf.output())
 
-def interpretation_items(d, summary, summary_source):
-    """(items, source) for the Interpretation section: the five fixed lines (always, computed by the software)
-    followed by Gemini's Narrative and Patch description when the AI text has that labelled structure."""
+def interpretation_items(d, summary=None, summary_source=None):
+    """(items, source) for the Interpretation section: the five fixed lines computed by the software. AI text, when
+    there is an AI report, replaces each line section by section at print time (_ReportPDF.interpretation)."""
     fixed = parse_interpretation(template_interpretation(report_facts(d)))
-    if summary_source != TEMPLATE_SOURCE:
-        ai = parse_interpretation(summary, AI_LABELS)
-        if ai:
-            # the AI patch line ends with the MDT sentence, so the fixed last line does not repeat it
-            lbl, body = fixed[-1]
-            fixed[-1] = (lbl, body.removesuffix(" " + MDT_SENTENCE))
-            return fixed + ai, summary_source
-    return fixed, "fixed template (AI text not used)"
+    ai = parse_ai_summary(summary, summary_source)
+    return fixed, (summary_source if ai else "fixed template (AI text not used)")
+
+def narrative_sections(d, summary, summary_source, style):
+    """[(title, text, marker)] for the on-screen preview: the same narrative text the PDF of `style` prints (AI or
+    fixed) with the same source marker ('' when there is no AI report)."""
+    ai = parse_ai_summary(summary, summary_source)
+    mark = lambda status: ({"ai": AI_SOURCE_LINE, "rejected": REJECTED_LINE}.get(status, FIXED_LINE) if ai else "")
+    out = []
+    def add(title, key, fixed):
+        text, status = ai_section(ai, style, key)
+        if isinstance(text, list):
+            text = " ".join(f"{x.get('item', '')}: {x.get('for_this_patient', '')}." for x in text if isinstance(x, dict))
+        if text or fixed:
+            out.append((title, text or fixed, mark(status)))
+    add(PROVISIONAL_LABEL, "impression", " ".join(provisional_impression(d)))
+    add("MDT summary", "mdt_summary", "")
+    for (label, body), key in zip(parse_interpretation(template_interpretation(report_facts(d))), INTERP_KEYS):
+        add(label, key, body)
+    if style == "detailed":
+        add("Patch description", "patch_description", "")
+    lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
+    hr = high_risk_features(d)
+    if hr:
+        lines.append("High-risk features present: " + "; ".join(hr) + ".")
+    add("Patient-specific features", "patient_risk_features", " ".join(lines))
+    if discordance(d):
+        add("Discordance / uncertainty", "discordance_explanation", discordance(d)["text"])
+    if style == "detailed":
+        add("For this patient (work-up)", "workup_rationale", "")
+    add("Management considerations for the MDT", "management_discussion", " ".join(management_items(d)))
+    add("Follow-up", "follow_up_plan", " ".join(SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])))
+    return out
 
 def ai_disclaimer(items, source):
-    """The labelled caution shown next to the AI-written narrative / patch description, or None."""
-    if not any(lbl in AI_EXTRA_LABELS for lbl, _ in items or []):
-        return None
-    return AI_TEXT_ONLY_DISCLAIMER if TEXT_ONLY_SOURCE_NOTE in (source or "") else AI_PATCH_DISCLAIMER
+    """Kept for old callers: the per-section source lines replace the old AI disclaimer."""
+    return None
 
 def interpretation_basis(items, source):
-    """Second half of the Source line: what the interpretation was written from."""
-    if not any(lbl in AI_EXTRA_LABELS for lbl, _ in items or []):
-        return "Written only from facts computed by the software; no images were used."
-    if TEXT_ONLY_SOURCE_NOTE in (source or ""):
-        return "Fixed lines computed by the software; the narrative was AI-written from the same facts (no patch images sent)."
-    return (f"Fixed lines computed by the software; the narrative and patch description were AI-written from the same "
-            f"facts and the {AI_PATCHES_FOR_GEMINI} top-attention patches (not the whole slide).")
+    """Second half of the Source line (kept for old callers)."""
+    return "Written only from facts computed by the software; no images were used."
 
 def _report_flags(d):
     flags = clinical_consistency_flags(d["subtype"], receptor_surrogate_subtype(d["er"], d["pr"], d["her2"], d.get("ki67")),
@@ -478,8 +559,9 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
              pr_c=pr_c, her2_c=her2_c, subtype_probs=subtype_probs, file=slide_file, low_tissue=low_tissue,
              attn_vals=attn_vals, contributions=contributions)
     r = _ReportPDF("Detailed report")
+    r.ai_report = parse_ai_summary(summary, summary_source)               # None -> fixed text everywhere
     r.case_details(d, clinician)                                          # 1
-    r.impression(d)                                                       # 2
+    r.impression(d)                                                       # 2 (+ MDT summary)
     r.summary_box(d, _report_flags(d))                                    # 3
     r.interpretation(*interpretation_items(d, summary, summary_source), d)   # 4
     r.workup(d)                                                           # 5
@@ -494,14 +576,16 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
     return r.output()
 
 def create_simple_report(d, clinician):
-    """Short 'simple' report (2 pages at most): the same sections 1-7 and 9 in short form, with the fixed
-    interpretation only (no AI text). Heatmaps, the checklist, contributions and performance are detailed-only."""
+    """Short 'simple' report (2 pages at most): the same sections 1-7 and 9 in short form. Uses the AI-written
+    simple sections when the case has an AI report (d['summary']), otherwise the fixed text. Heatmaps, the checklist,
+    contributions and performance are detailed-only."""
     r = _ReportPDF("Simple report", compact=True)
+    r.ai_report = parse_ai_summary(d.get("summary"), d.get("summary_source"))
     r.case_details(d, clinician)
     r.impression(d)
     r.summary_box(d, _report_flags(d))
     r.interpretation(parse_interpretation(template_interpretation(report_facts(d))),
-                     "fixed template (no AI text in the simple report)", d)
+                     d.get("summary_source") if r.ai_report else "fixed template (no AI text in the simple report)", d)
     r.workup(d)
     r.management(d)
     r.follow_up(d)
