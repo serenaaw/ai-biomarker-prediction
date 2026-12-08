@@ -10,7 +10,7 @@ from llm import (
 )
 from pdf_report import (_report_flags, create_simple_report, management_items, MANAGEMENT_LABEL, NO_ORDERS_NOTE,
                         REPORT_STATUS, workup_rows)
-from llm import coverage_flag, receptor_probability_label
+from llm import coverage_flag, patch_quality_flag, receptor_probability_label
 from llm import (discordance, high_risk_features, needs_reliability_explainer, nodes_line, provisional_impression,
                  PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, size_band_line)
 from report_content import SUBTYPE_CONTENT
@@ -94,6 +94,9 @@ def case_flags(data):
     cov = coverage_flag(data.get("density"))     # report-fixes: optional low-coverage quality flag
     if cov:
         flags = flags + [cov]
+    pq = patch_quality_flag(data.get("gallery"))  # K2: top attention patches dark, blurred or low in tissue
+    if pq:
+        flags = flags + [pq]
     return flags
 
 def render_summary_strip(data, flags):

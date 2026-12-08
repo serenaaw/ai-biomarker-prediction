@@ -3,11 +3,13 @@ Write 3 to 6 sentences per section, specific to this patient, with no repetition
 mdt_summary: 3 to 5 short lines (one per line) for the top of the report: the provisional AI-assisted
 impression, how sure it is, the most important test to confirm next, and any discordance or uncertainty.
 patch_description: describe the up to 3 patches you were shown; write nothing if you were shown none.
+narrative: 5 to 8 sentences (see rule 10).
+follow_up_plan: 3 to 4 sentences (see rule 12).
 discordance_explanation: only if FACTS says discordant or very_low_confidence is true; otherwise leave it out.
-workup_rationale: one short sentence per work-up item saying why it matters for this patient (the limit is per item).
 
 # Machine-read limits (characters per section). The app rejects a section above its limit.
 LIMIT mdt_summary 520
+LIMIT narrative 1300
 LIMIT impression 420
 LIMIT what_was_predicted 520
 LIMIT confidence_reasoning 520
@@ -17,6 +19,9 @@ LIMIT receptor_subtype_agreement 420
 LIMIT patient_risk_features 420
 LIMIT patch_description 520
 LIMIT discordance_explanation 420
-LIMIT workup_rationale 180
 LIMIT management_discussion 620
-LIMIT follow_up_plan 480
+LIMIT follow_up_plan 620
+
+# Machine-read sentence counts (min max). The app rejects a section outside the range.
+SENTENCES narrative 5 8
+SENTENCES follow_up_plan 3 4

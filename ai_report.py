@@ -9,15 +9,18 @@ import json, os, re
 from config import AI_FORBIDDEN_DRUGS, TEMPLATE_SOURCE, log
 from llm import (_call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
-                 nodes_line, overall_confidence, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE)
+                 nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
+                 top1_attention_share, weakest_receptor, weakest_receptor_reason)
 from report_content import (COMMON_CONFIRMATION, COMMON_FOLLOW_UP, COMMON_LOCAL_TREATMENT, CONDITIONAL_WORKUP,
-                            SUBTYPE_CONTENT)
+                            KI67_GENERAL, KI67_ITEM, SUBTYPE_CONTENT, confirmation_for)
 
 PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
 STYLES = ("simple", "detailed")
-SECTION_KEYS = ("mdt_summary", "impression", "what_was_predicted", "confidence_reasoning", "image_vs_clinical",
-                "clinical_inputs", "receptor_subtype_agreement", "patient_risk_features", "patch_description",
-                "discordance_explanation", "workup_rationale", "management_discussion", "follow_up_plan")
+# K2: "narrative" added; the "For this patient" work-up lines are rule-generated (pdf_report.workup_patient_lines)
+SECTION_KEYS = ("mdt_summary", "impression", "narrative", "what_was_predicted", "confidence_reasoning",
+                "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement", "patient_risk_features",
+                "patch_description", "discordance_explanation", "management_discussion", "follow_up_plan")
+SUMMARY_VERSIONS = (10, 11)        # 11 = K2 (narrative, no workup_rationale); 10 still readable
 AI_SOURCE_LINE = ("AI-written from computed facts and the reviewed content bank; not validated for histopathology; "
                   "not a diagnosis")
 FIXED_LINE = "fixed template"
@@ -26,7 +29,7 @@ REJECTED_LINE = "fixed template (AI text rejected)"
 ALLOWED_THRESHOLDS = {"20", "50", "40", "60", "80", "10"}
 # Treatment classes that are subtype-specific (not allowed in management text when the result is indeterminate)
 SUBTYPE_SPECIFIC_TERMS = ("endocrine", "anti-her2", "anti her2", "chemotherapy", "immunotherapy", "genomic assay",
-                          "targeted")
+                          "targeted", "parp", "checkpoint", "platinum", "cdk4/6", "ovarian function")
 INDETERMINATE_WORDS = ("indeterminate", "not be relied", "cannot", "uncertain", "unreliable", "not reliable",
                        "not confirmed", "withheld", "should not")
 _DRUGS_RE = re.compile(r"\b(" + "|".join(re.escape(d) for d in AI_FORBIDDEN_DRUGS) + r")\b", re.I)
@@ -35,6 +38,20 @@ _DOSES_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|ml|units?|iu|gy)\b|\bm
 _PHRASES_RE = re.compile(r"should be treated|diagnosed with|the patient has", re.I)
 _MARKDOWN_RE = re.compile(r"\*|`|^#{1,6}\s|^\s*[-•]\s", re.M)
 _WORDS_RE = re.compile(r"\bguarantee\w*\b|\bcertain(?:ly)?\b", re.I)
+# K2: internal terms (prompt vocabulary, file names, paths) never reach the report
+_INTERNAL_RE = re.compile(r"content[\s_-]*bank|\bfacts\b|\b[\w.-]+\.(?:json|npz|npy|pth|pt|py|csv|txt|xlsx|pkl)\b"
+                          r"|\b[A-Za-z]:[\\/]|\b(?:results|prompts|qa|ui|data|models?)/", re.I)
+# K2: "should not be relied on" belongs to the impression (and the fixed discordance box) only
+_RELIED_RE = re.compile(r"\brel(?:y|ied|ying)\s+(?:up)?on\b", re.I)
+RELIED_ALLOWED = ("impression",)
+# words that present a subtype as the answer (checked even when the subtype sits next to its probability)
+LIKELY_WORDS = ("likely", "probabl", "most consistent", "consistent with", "suggest", "favour", "favor", "in keeping",
+                "the answer", "indicates", "points to")
+REPEAT_WORDS = 8                   # the same run of 8+ words may not appear in two sections
+# K2: patch text when 2+ of the 3 top patches are dark, blurred or low in tissue
+PATCH_POOR_WORDS = ("dark", "blur", "low tissue", "little tissue", "low-cellularity", "low cellularity", "sparse",
+                    "artefact", "artifact", "out of focus", "background")
+PATCH_TUMOUR_WORDS = ("nest", "sheet", "tumour cell", "tumor cell", "malignant", "carcinoma")
 
 # ── prompt files ───────────────────────────────────────────────────────────────
 def load_prompt(name):
@@ -45,10 +62,23 @@ def style_limits(style):
     """{section: max characters} from the 'LIMIT key n' lines of prompts/report_style_<style>.txt."""
     return {k: int(v) for k, v in re.findall(r"^LIMIT\s+(\w+)\s+(\d+)\s*$", load_prompt(f"report_style_{style}.txt"), re.M)}
 
+def style_sentences(style):
+    """{section: (min, max) sentences} from the 'SENTENCES key a b' lines of the style file."""
+    return {k: (int(a), int(b)) for k, a, b in
+            re.findall(r"^SENTENCES\s+(\w+)\s+(\d+)\s+(\d+)\s*$", load_prompt(f"report_style_{style}.txt"), re.M)}
+
+def count_sentences(text):
+    return len([x for x in re.split(r"(?<=[.!?])\s+|\n+", (text or "").strip()) if x.strip()])
+
 # ── FACTS and CONTENT_BANK ─────────────────────────────────────────────────────
-def build_facts(d):
+def build_facts(d, gallery=None):
     """One dict with everything the narrative may say about this patient (numbers already formatted)."""
     f = report_facts(d)
+    gallery = gallery if gallery is not None else d.get("gallery")
+    pq = patch_quality(gallery)
+    n_poor = sum(x["poor"] for x in pq)
+    share = top1_attention_share(gallery)
+    weak, weak_rel, weak_auc = weakest_receptor(d)
     dis = discordance(d) or {}
     reasons = dis.get("reasons", [])
     very_low = confidence_very_low(d)
@@ -88,13 +118,28 @@ def build_facts(d):
         "very_low_confidence": very_low,
         "discordant": discordant,
         "receptors_indeterminate": bool(indeterminate_receptors(d)),
+        # K2: weakest link, attention concentration, the marker to confirm first
+        "weakest_receptor": {"marker": weak, "reliability": weak_rel, "why": weakest_receptor_reason(d, weak),
+                             "test_auc": f"{weak_auc:.2f}" if weak_auc is not None else "not available"},
+        "top1_attention_share": f"{share:g}%" if share is not None else "not available",
+        "confirm_first": (dis.get("prioritise") or "").split(" (")[0] or weak,
+        # K2: software measures of the top attention patches (dark / blurred / low tissue)
+        "top_patches": [{"rank": x["rank"], "tissue_fraction": f"{100 * x['tissue_fraction']:.0f}%",
+                         "mean_brightness": f"{x['mean_brightness']:g}",
+                         "blur_laplacian_variance": f"{x['blur_laplacian_variance']:g}",
+                         "dark": x["dark"], "blurred": x["blurred"], "low_tissue": x["low_tissue"]} for x in pq],
+        "poor_patches": f"{n_poor} of {len(pq)}" if pq else "not available",
+        "patches_mostly_poor": len(pq) >= 2 and n_poor >= 2,
     }
 
 def content_bank(d, facts=None):
     """Reviewed statements for the prompt. If very_low_confidence or discordant: the general (subtype-independent)
     lines only, never the subtype-specific ones."""
     facts = facts or build_facts(d)
-    bank = {"confirmation_and_workup": [f"{i}: {w}" for i, w in COMMON_CONFIRMATION]
+    vl = facts["very_low_confidence"] or facts["discordant"]
+    rows = ([(i, KI67_GENERAL if i == KI67_ITEM else w) for i, w in COMMON_CONFIRMATION] if vl
+            else confirmation_for(d["subtype"]))
+    bank = {"confirmation_and_workup": [f"{i}: {w}" for i, w in rows]
                                        + [f"{i}: {w}" for i, w in conditional_workup(d)],
             "local_treatment": list(COMMON_LOCAL_TREATMENT),
             "follow_up": list(COMMON_FOLLOW_UP)}
@@ -108,11 +153,8 @@ def content_bank(d, facts=None):
 
 # ── schema (both styles in one call) ───────────────────────────────────────────
 def _style_schema(style):
-    props = {k: {"type": "STRING"} for k in SECTION_KEYS if k not in ("workup_rationale",)}
-    if style == "detailed":
-        props["workup_rationale"] = {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
-            "item": {"type": "STRING"}, "for_this_patient": {"type": "STRING"}}}}
-    else:
+    props = {k: {"type": "STRING"} for k in SECTION_KEYS}
+    if style != "detailed":
         props.pop("patch_description", None)
     return {"type": "OBJECT", "properties": props}
 
@@ -140,8 +182,12 @@ def section_text(value):
         return " ".join(f"{x.get('item', '')}: {x.get('for_this_patient', '')}" for x in value if isinstance(x, dict))
     return value if isinstance(value, str) else ""
 
-def validate_section(key, value, facts, bank, limit, subtype):
-    """[(kind, detail)] for one section; [] if it is acceptable."""
+def _has(text, words):
+    t = text.lower()
+    return any(w.lower() in t for w in words)
+
+def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
+    """[(kind, detail)] for one section; [] if it is acceptable. `sentences` = (min, max) or None."""
     text = section_text(value).strip()
     problems = []
     if not text:
@@ -161,24 +207,65 @@ def validate_section(key, value, facts, bank, limit, subtype):
         problems.append(("markdown", "markdown symbols"))
     if _WORDS_RE.search(text):
         problems.append(("words", "forbidden word: " + _WORDS_RE.search(text).group(0)))
+    if _INTERNAL_RE.search(text):
+        problems.append(("internal", "internal term or path: " + _INTERNAL_RE.search(text).group(0)))
+    if key not in RELIED_ALLOWED and _RELIED_RE.search(text):
+        problems.append(("repetition", "'should not be relied on' belongs to the impression only"))
+    if sentences and not sentences[0] <= count_sentences(text) <= sentences[1]:
+        problems.append(("sentences", f"{count_sentences(text)} sentences (needs {sentences[0]} to {sentences[1]})"))
+    if key == "narrative":
+        weak = facts.get("weakest_receptor", {}).get("marker", "")
+        share = facts.get("top1_attention_share", "")
+        first = facts.get("confirm_first", "")
+        c = facts.get("clinical_input_contributions", {})
+        inputs = c.get("towards_predicted_subtype", []) + c.get("away_from_predicted_subtype", [])
+        input_words = {"Histological": "grade", "Lymph": "node", "Tumour": "size", "Age": "age"}
+        need = []
+        if weak and not re.search(rf"(?<![\w-]){re.escape(weak)}(?!\(\+\))(?![\w-])", text):
+            need.append(f"the weakest receptor ({weak})")
+        if share and share != "not available" and share not in text:
+            need.append(f"the top patch attention share ({share})")
+        first_re = re.compile(rf"(?<![\w-]){re.escape(first)}(?!\(\+\))(?![\w-])") if first else None
+        if first and not any(first_re.search(s_) and re.search(r"\bfirst\b", s_, re.I)
+                             for s_ in re.split(r"(?<=[.!?])\s+|\n+", text)):
+            need.append(f"which marker to confirm first ({first})")
+        if inputs and not _has(text, [input_words.get(x.split()[0], x.split()[0]) for x in inputs]):
+            need.append("the strongest clinical inputs")
+        if facts["patient"].get("high_risk_features") and not _has(
+                text, [w for h in facts["patient"]["high_risk_features"] for w in (h.split(" (")[0], h.split()[0])]):
+            need.append("the high-risk features")
+        if need:
+            problems.append(("narrative_content", "missing: " + "; ".join(need)))
+    if key == "follow_up_plan":
+        need = [n for n, words in (("pending tests", ("pending", "awaiting", "ihc", "ki-67")),
+                                   ("who reviews", ("pathologist",)),
+                                   ("what if the laboratory disagrees", ("disagree", "differ", "precedence")),
+                                   ("the follow-up pattern", ("follow-up", "follow up", "surveillance", "schedule")))
+                if not _has(text, words)]
+        if need:
+            problems.append(("follow_up_content", "missing: " + "; ".join(need)))
+    if key == "patch_description" and facts.get("patches_mostly_poor"):
+        if not _has(text, PATCH_POOR_WORDS) or _has(text, PATCH_TUMOUR_WORDS):
+            problems.append(("patch_quality", f"{facts.get('poor_patches')} top patches are dark, blurred or low in "
+                             "tissue: say so and do not describe tumour cells"))
     if facts["very_low_confidence"] or facts["discordant"]:
         sub_re = re.escape(subtype)
         for sent in re.split(r"(?<=[.!?])\s+|\n", text):
             # the name next to its own probability ("24.6% Luminal B", "Luminal B (35.9%)") only reports a number
             bare = re.sub(rf"\d+(?:\.\d+)?%\s*{sub_re}|{sub_re}\s*\(\d+(?:\.\d+)?%\)", " ", sent, flags=re.I)
-            # the FACTS test description ("Ki-67 (separates Luminal A from Luminal B)") names subtypes, not a verdict
+            # the test description in the facts ("Ki-67 (separates Luminal A from Luminal B)") names subtypes only
             if facts.get("test_to_prioritise"):
                 bare = bare.replace(facts["test_to_prioritise"], " ")
-            if subtype.lower() in bare.lower() and not any(w in sent.lower() for w in INDETERMINATE_WORDS):
+            likely = subtype.lower() in sent.lower() and any(w in sent.lower() for w in LIKELY_WORDS)
+            if ((subtype.lower() in bare.lower() or likely)
+                    and not any(w in sent.lower() for w in INDETERMINATE_WORDS)):
                 problems.append(("subtype_as_likely", "presents the predicted subtype as likely: " + sent.strip()[:90]))
                 break
         if key == "management_discussion" and (subtype.lower() in text.lower()
                                                or any(t in text.lower() for t in SUBTYPE_SPECIFIC_TERMS)):
             problems.append(("management_not_generic", "subtype-specific management for an indeterminate result"))
-    # workup_rationale: the limit is per item (one short sentence per work-up item)
-    sizes = [len(section_text([x])) for x in value] if isinstance(value, list) else [len(text)]
-    if limit and max(sizes) > limit:
-        problems.append(("too_long", f"{max(sizes)} characters (limit {limit}{' per item' if isinstance(value, list) else ''})"))
+    if limit and len(text) > limit:
+        problems.append(("too_long", f"{len(text)} characters (limit {limit})"))
     return problems
 
 def expected_keys(style, facts, with_images):
@@ -188,6 +275,25 @@ def expected_keys(style, facts, with_images):
     if not with_images or style == "simple":
         keys = [k for k in keys if k != "patch_description"]
     return keys
+
+def _word_runs(text, n=REPEAT_WORDS):
+    w = re.findall(r"\w+(?:[.,]\d+)?%?", section_text(text).lower())
+    return {" ".join(w[i:i + n]) for i in range(len(w) - n + 1)}
+
+def repeated_sections(sections):
+    """{key: other_key}: sections sharing a run of REPEAT_WORDS+ words with an earlier section (SECTION_KEYS order)."""
+    seen, out = {}, {}
+    for k in SECTION_KEYS:
+        if k not in sections:
+            continue
+        runs = _word_runs(sections[k])
+        hit = next((seen[r] for r in runs if r in seen), None)
+        if hit:
+            out[k] = hit
+            continue
+        for r in runs:
+            seen.setdefault(r, k)
+    return out
 
 def _parse_json(text):
     t = (text or "").strip()
@@ -202,11 +308,12 @@ def _parse_json(text):
 def generate_ai_report(d, gallery=None):
     """(summary_json, source, error). summary_json holds, per style, the accepted AI sections and the rejected ones;
     source is 'Gemini API (model)' or TEMPLATE_SOURCE when no AI text could be used at all (all sections fixed)."""
-    facts = build_facts(d)
+    facts = build_facts(d, gallery)
     bank = content_bank(d, facts)
     images = gemini_patch_jpegs(gallery)
     use_images = bool(images)
     limits = {s: style_limits(s) for s in STYLES}
+    sentences = {s: style_sentences(s) for s in STYLES}
     accepted = {s: {} for s in STYLES}
     failed = {s: {} for s in STYLES}
     feedback, model, err, retries = "", None, None, 0
@@ -229,12 +336,16 @@ def generate_ai_report(d, gallery=None):
             for k in expected_keys(s, facts, use_images):
                 if k in accepted[s]:
                     continue                                    # keep the first valid version of a section
-                probs = validate_section(k, got.get(k), facts, bank, limits[s].get(k), d["subtype"])
+                probs = validate_section(k, got.get(k), facts, bank, limits[s].get(k), d["subtype"],
+                                         sentences[s].get(k))
                 if probs:
                     failed[s][k] = probs
                 else:
-                    accepted[s][k] = got[k] if k == "workup_rationale" else _strip_emoji(got[k]).strip()
+                    accepted[s][k] = _strip_emoji(got[k]).strip()
                     failed[s].pop(k, None)
+            for k, other in repeated_sections(accepted[s]).items():     # K2: no repetition between sections
+                accepted[s].pop(k)
+                failed[s][k] = [("repetition", f"repeats {REPEAT_WORDS}+ words of another section")]
         if not any(failed[s] for s in STYLES):
             break
         if attempt == 0:
@@ -251,7 +362,7 @@ def generate_ai_report(d, gallery=None):
     if any(rejected.values()):
         log.warning("AI report: fixed text kept for %s", {s: v for s, v in rejected.items() if v})
     source = f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"
-    summary = {"version": 10, "source": source, "retries": retries, "simple": accepted["simple"],
+    summary = {"version": 11, "source": source, "retries": retries, "simple": accepted["simple"],
                "detailed": accepted["detailed"], "rejected": rejected,
                "violations": {s: {k: [kind for kind, _ in v] for k, v in failed[s].items()} for s in STYLES}}
     return json.dumps(summary, ensure_ascii=False), source, None
@@ -261,7 +372,7 @@ def parse_ai_summary(summary, source):
     if not summary or source == TEMPLATE_SOURCE:
         return None
     obj = _parse_json(summary)
-    return obj if obj and obj.get("version") == 10 else None
+    return obj if obj and obj.get("version") in SUMMARY_VERSIONS else None
 
 def ai_section(ai, style, key):
     """(text, status) for one section: status 'ai' (accepted AI text), 'rejected' (AI text was rejected; use the

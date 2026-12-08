@@ -15,10 +15,12 @@ from llm import (
 )
 from llm import (confidence_very_low, coverage_flag, receptor_probability_label, TABLE_PROBABILITY_NOTE,
                  WITHHELD_DESCRIPTION, WITHHELD_MANAGEMENT, withhold_subtype_specific)
+from llm import patch_quality_flag, size_band, subtype_class_metrics
 from report_content import COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
 from ai_report import AI_SOURCE_LINE, ai_section, FIXED_LINE, parse_ai_summary, REJECTED_LINE
 # Interpretation lines (fixed template order) and the AI sections that replace them
 INTERP_KEYS = ("what_was_predicted", "confidence_reasoning", "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement")
+INTERP_GROUP = ("narrative",) + INTERP_KEYS + ("patch_description", "patient_risk_features", "discordance_explanation")
 
 def management_items(d):
     """Management lines for the MDT. If the AI result cannot be relied on (very low confidence, or a discordance
@@ -63,6 +65,54 @@ def workup_rows(d):
     """(item, why) rows for the confirmation and work-up checklist: fixed per subtype + patient-specific rules."""
     content = SUBTYPE_CONTENT.get(d["subtype"], SUBTYPE_CONTENT["Luminal A"])
     return list(content["confirmation_workup"]) + conditional_workup(d)
+
+WHY_UNCERTAIN_LABEL = "Why the AI result is uncertain"
+SMALL_TEST_GROUP_N = 30
+
+def workup_patient_lines(d):
+    """K2: "For this patient" under the work-up table, rule-generated: one line per work-up row (all rows, including
+    BRCA testing and staging imaging), each from its own template with this patient's facts. Near-duplicate lines
+    are dropped."""
+    import difflib
+    sub = d["subtype"]
+    level, _ = overall_confidence(sub, d.get("conf"), d.get("subtype_probs"))
+    g = d.get("hist_grade")
+    grade = f"grade {int(float(g))}" if g not in (None, "") else "grade not provided"
+    size = f"{float(d['tumour_size']):g} mm" if d.get("tumour_size") not in (None, "") else None
+    band = size_band(d.get("tumour_size"))
+    nodes = d.get("lymph_nodes") or "not provided"
+    age = f"{float(d['age']):g}" if d.get("age") not in (None, "") else None
+    def rec(key, name):
+        p = d.get(f"{key}_c")
+        lbl = receptor_probability_label(d[key], p).replace(" (", " ").rstrip(")")     # "54.5% positive"
+        return f"{name} {marker_status(d[key], p)} ({lbl}, reliability {marker_reliability(name, p)})"
+    tumour = f"this {size} tumour ({band})" if size else "this tumour (size not provided)"
+    out = []
+    for item, _ in workup_rows(d):
+        if item.startswith("ER and PR"):
+            t = (f"{rec('er', 'ER')} and {rec('pr', 'PR')} are model estimates with {level} overall confidence; "
+                 "IHC sets the hormone-receptor status.")
+        elif item.startswith("HER2"):
+            t = (f"{rec('her2', 'HER2')}, {level} overall confidence: IHC, with ISH if 2+, decides whether "
+                 "HER2-directed options apply.")
+        elif item.startswith("Ki-67"):
+            t = (f"Predicted {sub}, {grade}: Ki-67 separates Luminal A from Luminal B for this patient."
+                 if sub in ("Luminal A", "Luminal B") else
+                 f"Predicted {sub}, {grade}: Ki-67 records proliferation and is not needed to define {sub}.")
+        elif item.startswith("Histopathology"):
+            t = f"Confirms invasive carcinoma, the {grade} entered and the pathological size of {tumour}."
+        elif item.startswith("Germline BRCA"):
+            t = (f"Age {age or 'not provided'} with a predicted Triple Negative result: germline testing is usually "
+                 "considered at 60 or under, and the result may inform the MDT.")
+        elif item.startswith("Systemic staging"):
+            t = (f"Lymph nodes {nodes} with {tumour}, {grade}: staging imaging may be considered per local "
+                 "protocol.")
+        else:
+            t = f"Relevant to {tumour}, {grade}, lymph nodes {nodes}."
+        if any(difflib.SequenceMatcher(None, t.lower(), o.lower()).ratio() > 0.85 for _, o in out):
+            continue
+        out.append((item, t))
+    return out
 
 class _ReportPDF:
     """Shared layout for the simple and the detailed report (A4, Helvetica, Latin-1 text)."""
@@ -190,15 +240,22 @@ class _ReportPDF:
         """(text, status) of one narrative section for this report style; (None, None) = fixed text, no marker."""
         return ai_section(self.ai_report, self.style, key)
 
+    def banner(self, keys):
+        """K2: one AI-written line per section group, shown when any section of the group is AI-written."""
+        if self.ai_report and any(self.ai(k)[1] == "ai" for k in keys):
+            self.note(AI_SOURCE_LINE, size=6.8)
+
     def mark(self, status):
-        """Source line under a narrative section, only when an AI report exists for this case."""
-        if self.ai_report:
-            self.note({"ai": AI_SOURCE_LINE, "rejected": REJECTED_LINE}.get(status, FIXED_LINE), size=6.8)
+        """Source line under a fixed-text part ('fixed template' / '... (AI text rejected)'), only when an AI report
+        exists for this case; AI-written parts are covered by the group banner."""
+        if self.ai_report and status != "ai":
+            self.note({"rejected": REJECTED_LINE}.get(status, FIXED_LINE), size=6.8)
 
     # ── 2. Provisional AI-assisted impression (+ MDT summary when AI-written) ──
     def impression(self, d):
         pdf = self.pdf
         self.heading(PROVISIONAL_LABEL, space=30)
+        self.banner(("impression", "mdt_summary"))
         text, status = self.ai("impression")
         pdf.set_fill_color(*PDF_LIGHT); pdf.set_draw_color(*PDF_NAVY)
         pdf.set_font("Helvetica", "", 9 if not self.compact else 8.6)
@@ -211,7 +268,6 @@ class _ReportPDF:
             self.room(14)
             self.para("MDT summary", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
             self.para(mdt, size=size, h=h)
-            self.mark(mstatus)
 
     # ── 3. Summary table ──
     def summary_box(self, d, flags):
@@ -259,8 +315,15 @@ class _ReportPDF:
                       "the fixed template.")
         else:
             self.note(f"Source: {source}. Written only from facts computed by the software; no images were used.")
+        self.banner(INTERP_GROUP)
         self.pdf.ln(0.5)
         size, h = self._sizes()
+        narrative, _ = self.ai("narrative")
+        if narrative:                             # AI only (K2)
+            self.room(14)
+            self.para("Narrative", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.para(narrative, size=size, h=h)
+            self.pdf.ln(0.5 if self.compact else 0.8)
         typical = SUBTYPE_CONTENT.get(d["subtype"], {}).get("typical_features", [])
         if typical:
             self.room(12)
@@ -269,6 +332,7 @@ class _ReportPDF:
                 self.para(WITHHELD_DESCRIPTION, size=size, h=h)
             else:
                 self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
+            self.mark(None)
             self.pdf.ln(0.5 if self.compact else 0.8)
         for (label, body), key in zip(items, INTERP_KEYS):
             text, status = self.ai(key)
@@ -305,11 +369,13 @@ class _ReportPDF:
             text, status = self.ai("discordance_explanation")
             if text:                              # AI explanation above the fixed box
                 self.pdf.ln(0.5)
+                self.room(12)
+                self.para(WHY_UNCERTAIN_LABEL, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
                 self.para(text, size=size, h=h)
-                self.mark(status)
             self.pdf.ln(1)
             self.callout("Discordance / uncertainty", dis["reasons"] + [dis["text"]],
                          fill=(253, 232, 232), edge=(198, 40, 40), ink=(150, 20, 20))
+            self.mark(None)
 
     # ── 5. Recommended confirmation and work-up (checklist) ──
     def workup(self, d):
@@ -328,15 +394,13 @@ class _ReportPDF:
                 row = t.row()
                 row.cell(_latin1(item), style=self.bold); row.cell(_latin1(why))
                 row.cell("[ ] pending"); row.cell("")
-        if self.style == "detailed":
-            rat, status = self.ai("workup_rationale")
-            if rat:                               # AI only: why each item matters for this patient
-                size, h = self._sizes()
-                self.pdf.ln(1)
-                self.para("For this patient", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-                self.bullets([f"{x.get('item', '')}: {x.get('for_this_patient', '')}" for x in rat
-                              if isinstance(x, dict) and x.get("for_this_patient")], size=8.6, h=4.1)
-                self.mark(status)
+        if self.style == "detailed":              # K2: rule-generated, one line per row
+            size, h = self._sizes()
+            self.pdf.ln(1)
+            self.room(14)
+            self.para("For this patient", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            self.bullets([f"{item}: {line}" for item, line in workup_patient_lines(d)], size=8.6, h=4.1)
+            self.mark(None)
 
     # ── 6. Management considerations for the MDT ──
     def management(self, d):
@@ -344,6 +408,7 @@ class _ReportPDF:
         size, h = self._sizes()
         self.heading("Management considerations for the MDT", space=34)
         self.para(MANAGEMENT_LABEL, size=8.4, style="B", h=4.0, color=(140, 85, 0))
+        self.banner(("management_discussion",))
         text, status = self.ai("management_discussion")
         if text:
             self.para(text, size=size, h=h)
@@ -357,6 +422,7 @@ class _ReportPDF:
         items = SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])
         size, h = self._sizes()
         self.heading("Follow-up", space=26)
+        self.banner(("follow_up_plan",))
         text, status = self.ai("follow_up_plan")
         if text:
             self.para(text, size=size, h=h)
@@ -437,7 +503,7 @@ class _ReportPDF:
         self.note(CONTRIB_CAPTION + " The values sum to the difference between these two figures.")
 
     # ── 8d. Model performance and limitations (results/about_numbers.json only; detailed only) ──
-    def performance(self, compact=False):
+    def performance(self, compact=False, subtype=None):
         # keep the heading, table and notes together on one page
         self.heading("Model performance and limitations", space=72 if not compact else 26)
         m, A = active_metrics(), ABOUT_NUMBERS
@@ -447,8 +513,8 @@ class _ReportPDF:
             self.para(validation_note(), size=8.8)
         else:
             ds = A["dataset"]
-            self.para(f"Test set: {ds['test']} {ds['name']} patients, never used for training or model selection; "
-                      f"{BACKBONE_NAME}, single run. Source: results/about_numbers.json.", size=8.5, h=4.2)
+            self.para(f"Test set: {ds['test']} {ds['name']} patients, not used for training or checkpoint selection; "
+                      f"also used for the final backbone comparison. {BACKBONE_NAME}, single run.", size=8.5, h=4.2)
             self.pdf.ln(0.5)
             self.pdf.set_font("Helvetica", "", 8.8)
             with self.pdf.table(col_widths=(30, 32, 28, 28), width=118, align="LEFT", line_height=4.8,
@@ -461,6 +527,22 @@ class _ReportPDF:
                     row = t.row()
                     row.cell(task); row.cell(f"{100 * m[task]['acc']:.1f}%")
                     row.cell(f"{m[task]['f1_macro']:.3f}"); row.cell(f"{m[task]['auc']:.3f}")
+            cm = subtype_class_metrics(subtype) if subtype else None
+            if cm:                                 # K2: the predicted subtype on the test set
+                self.pdf.ln(1)
+                with self.pdf.table(col_widths=(40, 26, 26, 26), width=118, align="LEFT", line_height=4.8,
+                                    text_align=("LEFT", "RIGHT", "RIGHT", "RIGHT"), headings_style=self.hdr,
+                                    borders_layout="HORIZONTAL_LINES", padding=(0.5, 1.5)) as t:
+                    row = t.row()
+                    for h in ("Predicted subtype", "Precision", "Recall", "Test n"):
+                        row.cell(h)
+                    row = t.row()
+                    row.cell(_latin1(subtype))
+                    row.cell("n/a" if cm["precision"] is None else f"{100 * cm['precision']:.1f}%")
+                    row.cell("n/a" if cm["recall"] is None else f"{100 * cm['recall']:.1f}%")
+                    row.cell(str(cm["n"]))
+                if cm["n"] < SMALL_TEST_GROUP_N:
+                    self.note(f"{subtype}: {cm['n']} test patients; small test group; interpret with caution.")
             self.pdf.ln(1)
         notes = [her2_caution() + " Confirm HER2 with IHC (ISH if 2+).", SUBTYPE_NOT_IMAGE_ONLY]
         if not compact:   # the simple report has no heatmaps
@@ -507,12 +589,11 @@ def narrative_sections(d, summary, summary_source, style):
     out = []
     def add(title, key, fixed):
         text, status = ai_section(ai, style, key)
-        if isinstance(text, list):
-            text = " ".join(f"{x.get('item', '')}: {x.get('for_this_patient', '')}." for x in text if isinstance(x, dict))
         if text or fixed:
             out.append((title, text or fixed, mark(status)))
     add(PROVISIONAL_LABEL, "impression", " ".join(provisional_impression(d)))
     add("MDT summary", "mdt_summary", "")
+    add("Narrative", "narrative", "")
     for (label, body), key in zip(parse_interpretation(template_interpretation(report_facts(d))), INTERP_KEYS):
         add(label, key, body)
     if style == "detailed":
@@ -523,9 +604,10 @@ def narrative_sections(d, summary, summary_source, style):
         lines.append("High-risk features present: " + "; ".join(hr) + ".")
     add("Patient-specific features", "patient_risk_features", " ".join(lines))
     if discordance(d):
-        add("Discordance / uncertainty", "discordance_explanation", discordance(d)["text"])
+        add(WHY_UNCERTAIN_LABEL, "discordance_explanation", discordance(d)["text"])
     if style == "detailed":
-        add("For this patient (work-up)", "workup_rationale", "")
+        out.append(("For this patient (work-up)", " ".join(f"{i}: {t}" for i, t in workup_patient_lines(d)),
+                    FIXED_LINE if ai else ""))
     add("Management considerations for the MDT", "management_discussion", " ".join(management_items(d)))
     add("Follow-up", "follow_up_plan", " ".join(SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])))
     return out
@@ -543,7 +625,9 @@ def _report_flags(d):
                                        d.get("ki67"), d.get("hist_grade"), d.get("er_c"), d.get("pr_c"),
                                        d.get("subtype_probs"))
     cov = coverage_flag(d.get("density"))       # report-fixes: optional low-coverage quality flag
-    return flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else []) + ([cov] if cov else [])
+    pq = patch_quality_flag(d.get("gallery"))   # K2: top attention patches dark, blurred or low in tissue
+    return (flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else []) + ([cov] if cov else [])
+            + ([pq] if pq else []))
 
 def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
                       clinician, summary, gallery=None,
@@ -571,7 +655,7 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
     r.patches(d)
     r.checklist(d)
     r.contributions(d)
-    r.performance()
+    r.performance(subtype=d["subtype"])
     r.signoff(clinician)                                                  # 9
     return r.output()
 

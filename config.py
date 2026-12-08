@@ -87,6 +87,15 @@ def load_about_numbers():
 
 ABOUT_NUMBERS = load_about_numbers()
 
+# K2: quality of the top-3 attention patches (software measures, passed to Gemini as facts).
+# Calibrated on 5 real BCNB-format slides (196 tiles): normal tiles have mean grey 105-160, Laplacian
+# variance 18-240 and tissue fraction 0.5-1.0 (the app keeps tiles with >= 0.5).
+PATCH_DARK_BELOW       = 90     # mean grey level (0-255) below this = dark
+PATCH_BLUR_BELOW       = 20.0   # variance of the Laplacian below this = blurred
+PATCH_LOW_TISSUE_BELOW = 0.60   # tissue fraction (HSV saturation test) below this = low tissue
+PATCH_QUALITY_FLAG     = ("Highest-attention patches are mostly low-cellularity, dark or blurred ({n} of 3); "
+                          "the explanation may reflect image artefacts.")
+
 def active_metrics():
     """{task: {acc, f1_macro, auc, ...}} for the deployed backbone, or None if unavailable."""
     try:
@@ -149,7 +158,7 @@ CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical featur
                     "Shows reliance, not causation.")
 
 # Bump when the summary prompt changes: cached summaries from older versions are regenerated
-SUMMARY_PROMPT_VERSION = 10  # v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
+SUMMARY_PROMPT_VERSION = 11  # v11 K2: narrative, no repetition, patch measures, rule-made work-up lines; v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
                              # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
                              # v8 Gemini also sees the top 3 attention patches and adds a patch description
                              # and a general management context (word filter removed)
