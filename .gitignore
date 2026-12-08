@@ -37,3 +37,9 @@ streamlit_*.txt
 # Local caches
 __pycache__/
 .venv/
+
+# Streamlit secrets and UAT material (never committed)
+.streamlit/secrets.toml
+uat_samples/
+qa/uat_*.csv
+qa/demo_*
