@@ -31,7 +31,9 @@ RULES
 9. No repetition. "Should not be relied on" (or any "relied on" wording) appears only in impression. Every
    other section adds new information (inputs, risk features, what to do next). Never reuse a run of 8 or
    more words from another section; this includes copying the same FACTS sentence into two sections.
-10. narrative: what was predicted, the strongest clinical inputs, the uncertainty and its source, the
+10. Call a clinical input "strong" (or strongest) only if its contribution is at least 1 percentage point;
+   otherwise describe its effect as small. narrative: what was predicted, the strongest clinical inputs, the
+   uncertainty and its source, the
    high-risk features and the next step. It must name weakest_receptor (the receptor with the lowest
    reliability), state top1_attention_share (how much of the attention the top patch carries) and say which
    marker to confirm first (confirm_first, with the word "first"). For indeterminate cases give the same

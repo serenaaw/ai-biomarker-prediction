@@ -6,8 +6,8 @@ checked on its own (validate_section); one whole-call retry; any section still f
 text for that section. The prompt text lives in prompts/*.txt and is read at run time.
 """
 import json, os, re, time
-from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
-                    TEMPLATE_SOURCE, log)
+from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, CLINICAL_DISPLAY, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
+                    STRONG_INPUT_MIN_POINTS, TEMPLATE_SOURCE, log)
 from llm import (_call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
                  nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
@@ -187,6 +187,37 @@ def _has(text, words):
     t = text.lower()
     return any(w.lower() in t for w in words)
 
+_STRONG_RE = re.compile(r"\bstrong(?:er|est|ly)?\b", re.I)
+# words that name each clinical input in the text (CLINICAL_DISPLAY name -> pattern)
+_INPUT_WORDS = {"Age": r"\bage\b", "Tumour size": r"\b(?:tumou?r\s+)?size\b", "Histological grade": r"\bgrade\b",
+                "Lymph nodes": r"\b(?:lymph\s+)?nodes?\b"}
+_POINTS_RE = re.compile(r"\(([+-]?\d+(?:\.\d+)?) points\)")
+
+def input_points(facts):
+    """{input display name: |contribution| in percentage points} from FACTS; inputs not provided count as 0."""
+    c = facts.get("clinical_input_contributions", {})
+    out = {}
+    for group in ("towards_predicted_subtype", "away_from_predicted_subtype", "little_effect", "not_provided"):
+        for item in c.get(group, []):
+            name = next((n for n in CLINICAL_DISPLAY.values() if item.startswith(n)), None)
+            if name:
+                m = _POINTS_RE.search(item)
+                out[name] = abs(float(m.group(1))) if m else 0.0
+    return out
+
+def strong_input_problems(text, facts):
+    """Inputs called 'strong' (strong / stronger / strongest / strongly in the same sentence) whose contribution is below
+    STRONG_INPUT_MIN_POINTS percentage points. Empty list = fine."""
+    pts = input_points(facts)
+    bad = []
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        if not _STRONG_RE.search(sentence):
+            continue
+        for name, pat in _INPUT_WORDS.items():
+            if re.search(pat, sentence, re.I) and pts.get(name, 0.0) < STRONG_INPUT_MIN_POINTS and name not in bad:
+                bad.append(name)
+    return bad
+
 def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     """[(kind, detail)] for one section; [] if it is acceptable. `sentences` = (min, max) or None."""
     text = section_text(value).strip()
@@ -196,6 +227,10 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     unknown = sorted(set(_NUM_RE.findall(_NAME_NUMS_RE.sub(" ", text))) - _allowed_numbers(facts, bank))
     if unknown:
         problems.append(("numbers", "numbers not in FACTS: " + ", ".join(unknown)))
+    weak_strong = strong_input_problems(text, facts)
+    if weak_strong:
+        problems.append(("strong_input", f"called strong but below {STRONG_INPUT_MIN_POINTS:g} percentage point: "
+                         + ", ".join(weak_strong)))
     if _DRUGS_RE.search(text):
         problems.append(("drugs", "drug names: " + ", ".join(sorted({m.lower() for m in _DRUGS_RE.findall(text)}))))
     if _DOSES_RE.search(text):

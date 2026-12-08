@@ -179,6 +179,9 @@ GEMINI_DAILY_QUOTA_DELAY_S = 60
 GEMINI_TIME_BUDGET_S  = 45
 GEMINI_MIN_CALL_S     = 3             # no new call is started with less time than this left in the budget
 AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."
+# Narrative wording (overnight task 5): an input may be called "strong" only if its contribution is at least this
+# many percentage points of the predicted-subtype probability
+STRONG_INPUT_MIN_POINTS = 1.0
 # If Gemini is unavailable or its text breaks a rule, template_interpretation() writes the same
 # five-line Interpretation from the same facts; this label marks it as such.
 # Patient Data: grade dropdown has no default; "Not provided" is sent to the model as a missing grade (training mean)
