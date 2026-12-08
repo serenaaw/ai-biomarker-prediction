@@ -363,6 +363,7 @@ def get_history(role, staff_id):
 # ── Admin exports ──────────────────────────────────────────────────────────────
 # (export column, table alias, DB column). Only columns that exist in this DB are exported.
 # er_prob/pr_prob/her2_prob/model_backbone are blank for cases saved before they were recorded.
+# Ki-67 is no longer collected, so it is not exported (the DB column and old values are kept).
 ADMIN_CASE_COLUMNS = [
     ("case_id",             "pr", "case_id"),
     ("created_at",          "pr", "created_at"),
@@ -371,7 +372,6 @@ ADMIN_CASE_COLUMNS = [
     ("tumour_size",         "p",  "tumour_size"),
     ("hist_grade",          "p",  "hist_grade"),
     ("lymph_nodes",         "p",  "lymph_nodes"),
-    ("ki67",                "p",  "ki67"),
     ("er_prediction",       "pr", "er_status"),
     ("er_probability",      "pr", "er_prob"),
     ("pr_prediction",       "pr", "pr_status"),

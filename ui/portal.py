@@ -326,7 +326,7 @@ def main_portal():
 
             display_cols = {
                 "patient_id":"Patient ID","age":"Age","tumour_size":"Tumour (mm)",
-                "hist_grade":"Grade","ki67":"Ki-67(%, older cases)","menopausal":"Menopausal",
+                "hist_grade":"Grade","menopausal":"Menopausal",
                 "lymph_nodes":"Lymph Nodes","er_status":"ER","er_prob":"ER Prob.(%)",
                 "pr_status":"PR","pr_prob":"PR Prob.(%)",
                 "her2_status":"HER2","her2_prob":"HER2 Prob.(%)","molecular_subtype":"Subtype",
@@ -340,8 +340,9 @@ def main_portal():
             disp["Family Hx"] = disp["Family Hx"].map({1: "Yes", 0: "No"}).fillna("No")
             if "Lymph Nodes" in disp:   # stored as "Unknown" when not entered; shown as in the PDF
                 disp["Lymph Nodes"] = disp["Lymph Nodes"].map(lymph_display)
-            # Menopausal status / laterality are no longer collected: kept in the DB, not shown here
-            disp = disp.drop(columns=["prediction_id", "has_report", "Menopausal", "Laterality"], errors="ignore")
+            # Menopausal status, laterality and Ki-67 are no longer collected: kept in the DB (Ki-67 still feeds the
+            # review priority of older cases), not shown here
+            disp = disp.drop(columns=["prediction_id", "has_report", "Menopausal", "Laterality", "ki67"], errors="ignore")
             # Each probability next to its prediction; cases saved before they were recorded stay blank
             cols = [c for c in disp.columns if c not in ("ER Prob.(%)", "PR Prob.(%)", "HER2 Prob.(%)", "Model")]
             for after, col in (("ER", "ER Prob.(%)"), ("PR", "PR Prob.(%)"), ("HER2", "HER2 Prob.(%)"),
