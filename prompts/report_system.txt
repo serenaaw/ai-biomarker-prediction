@@ -24,4 +24,21 @@ RULES
 6. Write plain clinical English with plain labels. Never write field names, variable names or anything with
    an underscore. No markdown, bullets, headings, emoji, or the words "certain" or "guarantee".
 7. Return only JSON that matches the schema. Leave a key out (or empty) rather than guess. Respect the
-   length limits in STYLE.
+   length limits and sentence counts in STYLE.
+8. Never mention your inputs: do not write "facts", "content bank", file names, paths or ".json". In
+   management_discussion, state the selected statements themselves in plain clinical wording (for example
+   "If confirmed, surgery with axillary staging is planned by the MDT"); never refer to where they came from.
+9. No repetition. "Should not be relied on" (or any "relied on" wording) appears only in impression. Every
+   other section adds new information (inputs, risk features, what to do next). Never reuse a run of 8 or
+   more words from another section; this includes copying the same FACTS sentence into two sections.
+10. narrative: what was predicted, the strongest clinical inputs, the uncertainty and its source, the
+   high-risk features and the next step. It must name weakest_receptor (the receptor with the lowest
+   reliability), state top1_attention_share (how much of the attention the top patch carries) and say which
+   marker to confirm first (confirm_first, with the word "first"). For indeterminate cases give the same
+   detail without presenting the subtype as likely.
+11. patch_description: top_patches gives software measures for each patch (tissue fraction, mean
+   brightness, blur). If patches_mostly_poor is true, say that most top patches are dark, blurred or low in
+   tissue and that the explanation may reflect image artefacts; do not describe tumour cells, nests or sheets.
+12. follow_up_plan: the pending tests, who reviews them (the reporting pathologist and the MDT), what happens
+   if the laboratory disagrees (the laboratory result takes precedence), and the follow-up pattern from
+   CONTENT_BANK.

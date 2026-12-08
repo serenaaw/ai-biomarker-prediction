@@ -4,7 +4,8 @@ from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
     AI_FORBIDDEN_DRUGS, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
-    MARKER_INDETERMINATE_BAND, N_CLIN_WORD,
+    MARKER_INDETERMINATE_BAND, N_CLIN_WORD, PATCH_BLUR_BELOW, PATCH_DARK_BELOW, PATCH_LOW_TISSUE_BELOW,
+    PATCH_QUALITY_FLAG, TILE_SAT_THRESHOLD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
@@ -420,6 +421,81 @@ def coverage_flag(density):
     if v < LOW_COVERAGE_PCT:
         return f"Low tissue coverage ({v:g}%): the image may not be representative of the tumour."
     return None
+
+def patch_quality(gallery, k=3):
+    """K2: per top-k attention patch (rank order): tissue fraction, mean brightness, blur (variance of the
+    Laplacian) and whether it is dark, blurred or low in tissue. [] if there are no patches."""
+    import cv2
+    out = []
+    for g in sorted(gallery or [], key=lambda g: g.get("rank", 0))[:k]:
+        try:
+            p = np.asarray(g["patch"]).astype(np.uint8)
+            if p.ndim == 2:
+                p = np.stack([p] * 3, -1)
+            p = p[..., :3]
+            grey = cv2.cvtColor(p, cv2.COLOR_RGB2GRAY)
+            tissue = float(np.mean(cv2.cvtColor(p, cv2.COLOR_RGB2HSV)[..., 1] > TILE_SAT_THRESHOLD))
+            bright = float(grey.mean())
+            blur = float(cv2.Laplacian(grey, cv2.CV_64F).var())
+        except Exception:
+            continue
+        dark, blurred, low = bright < PATCH_DARK_BELOW, blur < PATCH_BLUR_BELOW, tissue < PATCH_LOW_TISSUE_BELOW
+        out.append({"rank": int(g.get("rank", len(out) + 1)), "tissue_fraction": round(tissue, 2),
+                    "mean_brightness": round(bright, 1), "blur_laplacian_variance": round(blur, 1),
+                    "dark": dark, "blurred": blurred, "low_tissue": low, "poor": dark or blurred or low})
+    return out
+
+def patch_quality_flag(gallery):
+    """Flag text when 2 or more of the top 3 attention patches are dark, blurred or low in tissue, else None."""
+    q = patch_quality(gallery)
+    n = sum(x["poor"] for x in q)
+    return PATCH_QUALITY_FLAG.format(n=n) if len(q) >= 2 and n >= 2 else None
+
+def top1_attention_share(gallery):
+    """Attention weight of the top patch as a % of the whole bag (MIL attention sums to 1), or None."""
+    top = sorted(gallery or [], key=lambda g: g.get("rank", 0))[:1]
+    try:
+        return round(100 * float(top[0]["attn"]), 1) if top else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+_REL_RANK = {"low": 0, "moderate": 1, "higher": 2}
+
+def weakest_receptor(d):
+    """(marker, reliability, test AUC or None): the receptor with the lowest reliability; ties broken first by
+    this case's probability (closest to 50% = indeterminate), then by the lower test AUC."""
+    m = active_metrics() or {}
+    rows = []
+    for key, name in (("er", "ER"), ("pr", "PR"), ("her2", "HER2")):
+        p = d.get(f"{key}_c")
+        auc = (m.get(name) or {}).get("auc")
+        dist = abs(float(p) - 50) if p is not None else 50.0
+        near = dist <= MARKER_INDETERMINATE_BAND
+        rows.append((_REL_RANK[marker_reliability(name, p)], not near, dist if near else 0.0,
+                     auc if auc is not None else 1.0, name, marker_reliability(name, p), auc))
+    r = min(rows)
+    return r[4], r[5], r[6]
+
+def weakest_receptor_reason(d, marker):
+    """Why that receptor is the weakest link, in plain words."""
+    p = d.get(f"{marker.lower()}_c")
+    if p is not None and abs(float(p) - 50) <= MARKER_INDETERMINATE_BAND:
+        return f"this case's probability is within {MARKER_INDETERMINATE_BAND:g} points of 50%"
+    return "it has the lowest test AUC of the three receptors"
+
+def subtype_class_metrics(subtype):
+    """{precision, recall, n} on the test set for one subtype, from the saved confusion matrix of the deployed
+    backbone in results/about_numbers.json; None if unavailable."""
+    from config import ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS
+    try:
+        conf = ABOUT_NUMBERS["backbones"][ABOUT_ACTIVE_BACKBONE]["detail"]["subtype_confusion"]
+        labels, rows = conf["labels"], conf["rows_true_cols_pred"]
+        i = labels.index(subtype)
+    except (TypeError, KeyError, ValueError):
+        return None
+    tp = rows[i][i]
+    n_true, n_pred = sum(rows[i]), sum(r[i] for r in rows)
+    return {"precision": tp / n_pred if n_pred else None, "recall": tp / n_true if n_true else None, "n": n_true}
 
 def provisional_impression(d):
     """2-4 lines: subtype, receptor pattern, grade, size band, nodes, overall confidence. Never a diagnosis."""

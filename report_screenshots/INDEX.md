@@ -89,3 +89,17 @@ section present in full, detailed 4 pages and simple 2 pages.
 |---|---|
 | ai_report_tn_confident_detailed_page1-4.png, ai_report_tn_confident_simple_page1-2.png | TEST-GOLD-TN (slide 130.jpg, age 39, 45 mm, grade 3, N+(>2)): Triple Negative 91.97%, higher confidence; AI impression and MDT summary near the top; AI patch description and "For this patient" work-up bullets (detailed) |
 | ai_report_luminal_very_low_detailed_page1-4.png, ai_report_luminal_very_low_simple_page1-2.png | TEST-GOLD-LUM (slide 9.jpg, age 76, 52 mm, grade 3, N+(1-2)): Luminal B 35.88%, very low and discordant; AI text never presents the subtype as likely; generic management; AI discordance explanation above the fixed box; subtype description withheld |
+
+## K2 report quality (2026-12-08)
+
+Same two fictional cases and the same fake Gemini answer process as above (no API call; every section accepted by the
+K2 validators on the first call). Shows: the Narrative (weakest receptor, top-patch attention share, marker to
+confirm first), one AI-written line per section group with "fixed template" under the fixed parts, rule-generated
+"For this patient" lines (one per work-up row), the Ki-67 row by prediction, the "Why the AI result is uncertain"
+heading, the patch-quality flag (Luminal case: 3 of 3 top patches dark, blurred or low in tissue) and section 11
+with the predicted-subtype precision/recall/test n row. No text outside the page; detailed 4 and 5 pages, simple 2.
+
+| File | What it shows |
+|---|---|
+| k2_tn_confident_detailed_page1-4.png, k2_tn_confident_simple_page1-2.png | TEST-GOLD-TN: Triple Negative 91.97%, higher confidence; section 11 "Triple Negative 38.5% / 31.2% / 16" with "small test group; interpret with caution" |
+| k2_luminal_very_low_detailed_page1-5.png, k2_luminal_very_low_simple_page1-2.png | TEST-GOLD-LUM: Luminal B 35.88%, very low; weakest receptor ER (probability within 10 points of 50%); patch-quality flag; generic management |
