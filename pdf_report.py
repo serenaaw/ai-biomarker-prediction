@@ -222,7 +222,7 @@ class _ReportPDF:
             ("Lymph nodes", d.get("lymph_nodes") if d.get("lymph_nodes") not in (None, "", "Unknown") else "Not provided"),
             ("BRCA family history", "Not recorded" if fh is None else ("Yes" if fh else "No")),
             ("Slide file", d.get("file") or "N/A"),
-            ("Tissue coverage*", "N/A" if dens in (None, "") else f"{str(dens).rstrip('%')}% of image"),
+            ("Tissue coverage", "N/A" if dens in (None, "") else f"{str(dens).rstrip('%')}% of image"),
         ]
         self.white_rows()                  # as before: white rows
         self.pdf.set_font("Helvetica", "", 8.8)
