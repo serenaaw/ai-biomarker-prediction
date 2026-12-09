@@ -1,4 +1,5 @@
 import os, json, logging
+from datetime import datetime, timedelta, timezone
 
 def get_setting(name, default=None):
     """Environment variable (from .env or the host) if it is set, exactly as os.getenv returns it;
@@ -93,7 +94,7 @@ ABOUT_NUMBERS = load_about_numbers()
 PATCH_DARK_BELOW       = 90     # mean grey level (0-255) below this = dark
 PATCH_BLUR_BELOW       = 20.0   # variance of the Laplacian below this = blurred
 PATCH_LOW_TISSUE_BELOW = 0.60   # tissue fraction (HSV saturation test) below this = low tissue
-PATCH_QUALITY_FLAG     = ("Highest-attention patches are mostly low-cellularity, dark or blurred ({n} of 3); "
+PATCH_QUALITY_FLAG     = ("Highest-attention patches are mostly low in tissue, dark or blurred ({n} of 3); "
                           "the explanation may reflect image artefacts.")
 
 def active_metrics():
@@ -177,8 +178,19 @@ GEMINI_5XX_ATTEMPTS   = 2
 GEMINI_5XX_WAIT_S     = 2
 GEMINI_DAILY_QUOTA_DELAY_S = 60
 GEMINI_TIME_BUDGET_S  = 45
-GEMINI_MIN_CALL_S     = 3             # no new call is started with less time than this left in the budget
+GEMINI_MIN_CALL_S     = 10            # no new call is started with less time than this left in the budget (the API
+                                      # refuses a request with a shorter deadline: 400 seen with ~5 s left)
+# Thinking effort for the gemini-3 models ("low" keeps one report call well inside the time budget; measured
+# ~40 s with the default effort). Other models keep their own default. Set GEMINI_THINKING_LEVEL to change it.
+GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
 AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."
+# Report and Case History times are Malaysian time (Asia/Kuala_Lumpur, UTC+8, no daylight saving), also on a cloud
+# server that runs on UTC. A fixed offset needs no time-zone database (Windows has none without tzdata).
+APP_TZ = timezone(timedelta(hours=8), "MYT")
+
+def local_time(fmt="%Y-%m-%d %H:%M"):
+    """The current Malaysian time (UTC+8) formatted with `fmt`, whatever the server time zone."""
+    return datetime.now(APP_TZ).strftime(fmt)
 # Narrative wording (overnight task 5): an input may be called "strong" only if its contribution is at least this
 # many percentage points of the predicted-subtype probability
 STRONG_INPUT_MIN_POINTS = 1.0

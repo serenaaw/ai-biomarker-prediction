@@ -8,11 +8,11 @@ text for that section. The prompt text lives in prompts/*.txt and is read at run
 import json, os, re, time
 from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, CLINICAL_DISPLAY, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
                     STRONG_INPUT_MIN_POINTS, TEMPLATE_SOURCE, log)
-from llm import (_call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
+from llm import (larger_or_node_positive, _call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
                  nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
                  top1_attention_share, weakest_receptor, weakest_receptor_reason)
-from report_content import (COMMON_CONFIRMATION, COMMON_FOLLOW_UP, COMMON_LOCAL_TREATMENT, CONDITIONAL_WORKUP,
+from report_content import (COMMON_BRCA_TESTING, COMMON_CONFIRMATION, COMMON_FOLLOW_UP, COMMON_LOCAL_TREATMENT, CONDITIONAL_WORKUP,
                             KI67_GENERAL, KI67_ITEM, SUBTYPE_CONTENT, confirmation_for)
 
 PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
@@ -125,10 +125,10 @@ def build_facts(d, gallery=None):
         "top1_attention_share": f"{share:g}%" if share is not None else "not available",
         "confirm_first": (dis.get("prioritise") or "").split(" (")[0] or weak,
         # K2: software measures of the top attention patches (dark / blurred / low tissue)
-        "top_patches": [{"rank": x["rank"], "tissue_fraction": f"{100 * x['tissue_fraction']:.0f}%",
-                         "mean_brightness": f"{x['mean_brightness']:g}",
-                         "blur_laplacian_variance": f"{x['blur_laplacian_variance']:g}",
-                         "dark": x["dark"], "blurred": x["blurred"], "low_tissue": x["low_tissue"]} for x in pq],
+        # tonight-ready: no measurements (brightness, blur, tissue %) - only plain yes/no quality flags
+        "top_patches": [{"rank": x["rank"], "dark": x["dark"], "blurred": x["blurred"], "low_tissue": x["low_tissue"]}
+                        for x in pq],
+        "tumour_over_20mm_or_node_positive": larger_or_node_positive(d),
         "poor_patches": f"{n_poor} of {len(pq)}" if pq else "not available",
         "patches_mostly_poor": len(pq) >= 2 and n_poor >= 2,
     }
@@ -148,7 +148,9 @@ def content_bank(d, facts=None):
         c = SUBTYPE_CONTENT.get(d["subtype"], {})
         bank["subtype"] = d["subtype"]
         bank["typical_features"] = list(c.get("typical_features", []))
-        bank["subtype_management"] = [m for m in c.get("management_considerations", []) if m not in COMMON_LOCAL_TREATMENT]
+        bank["subtype_management"] = list(c.get("management_considerations", [])) + [COMMON_BRCA_TESTING]
+        if larger_or_node_positive(d):     # tonight-ready: never for a tumour of 20 mm or less with N0
+            bank["options_for_tumour_over_20mm_or_node_positive"] = list(c.get("larger_or_node_positive", []))
         bank["subtype_follow_up"] = [x for x in c.get("follow_up", []) if x not in COMMON_FOLLOW_UP]
     return bank
 
@@ -218,6 +220,45 @@ def strong_input_problems(text, facts):
                 bad.append(name)
     return bad
 
+# tonight-ready rules (b, c, f): no stage, options only for larger / node-positive disease, no "risk factor" for a
+# small tumour or N0, no "pathological", no morphology, no numbers in the patch description, receptor percentages only
+# in the impression and MDT summary
+_STAGE_RE = re.compile(r"\bstage\s+(?:[0-4]|i{1,3}v?|iv)\b", re.I)
+_OPTIONS_RE = re.compile(r"immunotherap\w*|immune checkpoint|checkpoint inhibitor|\bPARP\b|\bplatinum\b|neoadjuvant|"
+                         r"pre-?operative|CDK4/6|ovarian function suppression|extended endocrine", re.I)
+_PATHOLOGIC_RE = re.compile(r"\bpatholog(?:ic|ical|ically)\b", re.I)
+_MORPH_RE = re.compile(r"\bcellular(?:ity)?\b|\bnucle(?:i|us|ar)\b|\bglands?\b|\bglandular\b|\bmito(?:tic|ses|sis)\b|"
+                       r"\bpleomorph\w*|\bnecro(?:sis|tic)\b|\btubul(?:e|es|ar)\b|\bstroma\w*|\bmorpholog\w*", re.I)
+_ASCO_NUCLEI_RE = re.compile(r"stained (?:tumou?r )?(?:cell )?nuclei", re.I)
+_RISK_RE = re.compile(r"risk", re.I)
+_NOT_RISK_RE = re.compile(r"\b(?:not|no|lower|low)\b[\s\w-]{0,20}risk|low-risk", re.I)
+_SIZE_WORD_RE = re.compile(r"\bsize\b|\b\d+(?:\.\d+)?\s*mm\b|<=\s*20", re.I)
+_N0_RE = re.compile(r"\bN0\b|node-negative|negative (?:lymph )?nodes", re.I)
+PERCENT_SECTIONS = ("impression", "mdt_summary")
+
+def _small_tumour(facts):
+    m = re.match(r"(\d+(?:\.\d+)?)", str(facts.get("patient", {}).get("tumour_size", "")))
+    return bool(m) and float(m.group(1)) <= 20
+
+def risk_word_problems(text, facts):
+    """Sentences calling a tumour of 20 mm or less, or N0, a risk factor / high-risk feature."""
+    n0 = "N0" in str(facts.get("patient", {}).get("lymph_nodes", ""))
+    small = _small_tumour(facts)
+    bad = []
+    for sent in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        if not _RISK_RE.search(sent) or _NOT_RISK_RE.search(sent):
+            continue
+        if (small and _SIZE_WORD_RE.search(sent)) or (n0 and _N0_RE.search(sent)):
+            bad.append(sent.strip()[:80])
+    return bad
+
+def receptor_percentages(text, facts):
+    """Receptor probabilities (as in FACTS) written in the text, ignoring numbers that are also other facts."""
+    rec = facts.get("receptors", {})
+    nums = {m.group(1) for r in rec.values() for m in [re.match(r"(\d+(?:\.\d+)?)%", str(r.get("probability", "")))] if m}
+    others = set(_NUM_RE.findall(json.dumps({k: v for k, v in facts.items() if k != "receptors"}, ensure_ascii=False)))
+    return sorted(n for n in nums - others if re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", text))
+
 def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     """[(kind, detail)] for one section; [] if it is acceptable. `sentences` = (min, max) or None."""
     text = section_text(value).strip()
@@ -231,6 +272,24 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     if weak_strong:
         problems.append(("strong_input", f"called strong but below {STRONG_INPUT_MIN_POINTS:g} percentage point: "
                          + ", ".join(weak_strong)))
+    if _STAGE_RE.search(text):
+        problems.append(("stage", "a stage was written (the report has no stage): " + _STAGE_RE.search(text).group(0)))
+    if not facts.get("tumour_over_20mm_or_node_positive") and _OPTIONS_RE.search(text):
+        problems.append(("options_not_justified", "option only for a tumour over 20 mm or node-positive disease: "
+                         + _OPTIONS_RE.search(text).group(0)))
+    risky = risk_word_problems(text, facts)
+    if risky:
+        problems.append(("risk_factor", "a tumour of 20 mm or less, or N0, called a risk factor: " + risky[0]))
+    if _PATHOLOGIC_RE.search(text):
+        problems.append(("pathologic", "'" + _PATHOLOGIC_RE.search(text).group(0) + "' is not in the input"))
+    morph = _MORPH_RE.search(_ASCO_NUCLEI_RE.sub(" ", text))     # the ASCO/CAP IHC cut-off wording is not morphology
+    if morph:
+        problems.append(("morphology", "morphological claim: " + morph.group(0)))
+    if key == "patch_description" and re.search(r"\d", text):
+        problems.append(("patch_numbers", "numbers in the patch description"))
+    if key not in PERCENT_SECTIONS and receptor_percentages(text, facts):
+        problems.append(("receptor_percent", "receptor probabilities belong to the impression and summary only: "
+                         + ", ".join(receptor_percentages(text, facts))))
     if _DRUGS_RE.search(text):
         problems.append(("drugs", "drug names: " + ", ".join(sorted({m.lower() for m in _DRUGS_RE.findall(text)}))))
     if _DOSES_RE.search(text):
@@ -390,7 +449,8 @@ def generate_ai_report(d, gallery=None):
             for k, other in repeated_sections(accepted[s]).items():     # K2: no repetition between sections
                 accepted[s].pop(k)
                 failed[s][k] = [("repetition", f"repeats {REPEAT_WORDS}+ words of another section")]
-        if not any(failed[s] for s in STYLES):
+        # a rejected patch description alone does not trigger the retry: the report then prints a fixed plain sentence
+        if not any(k != "patch_description" for s in STYLES for k in failed[s]):
             break
         if attempt == 0:
             retries += 1
@@ -418,6 +478,22 @@ def generate_ai_report(d, gallery=None):
                "service_note": bool(service_failed and any(rejected.values())),
                "violations": {s: {k: [kind for kind, _ in v] for k, v in failed[s].items()} for s in STYLES}}
     return json.dumps(summary, ensure_ascii=False), source, None
+
+SECTION_NAMES = {"mdt_summary": "MDT summary", "impression": "provisional impression", "narrative": "narrative",
+                 "what_was_predicted": "what was predicted", "confidence_reasoning": "how sure the model is",
+                 "image_vs_clinical": "image alone versus inputs", "clinical_inputs": "clinical inputs",
+                 "receptor_subtype_agreement": "receptor agreement", "patient_risk_features": "patient-specific features",
+                 "patch_description": "patch description", "discordance_explanation": "why the result is uncertain",
+                 "management_discussion": "management", "follow_up_plan": "follow-up"}
+
+def service_note_text(ai, style):
+    """The AI_SERVICE_NOTE line naming the sections of this report style that fell back to fixed text, or None when
+    none did. `ai` = parse_ai_summary(...) or None (the whole report uses fixed text). Call it only when the note is
+    needed (service_note_needed)."""
+    if not ai:
+        return AI_SERVICE_NOTE.rstrip(".") + ": all AI-written sections."
+    names = [SECTION_NAMES.get(k, k.replace("_", " ")) for k in (ai.get("rejected") or {}).get(style, [])]
+    return AI_SERVICE_NOTE.rstrip(".") + ": " + ", ".join(names) + "." if names else None
 
 def service_note_needed(summary, source, err=None):
     """True when the report must show AI_SERVICE_NOTE: some or all sections use fixed text because the AI service

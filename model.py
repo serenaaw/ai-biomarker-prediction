@@ -2,8 +2,37 @@ import streamlit as st
 import os, json, logging
 import torch
 import torch.nn as nn
-import importlib.util, threading
+import importlib.util, threading, time
 from config import CLINICAL_EMBED_DIM, CLINICAL_FEATURES, NUM_CLINICAL_FEATURES, VIT_CKPT_PATH
+from perf import record, timed
+
+def available_cpus():
+    """CPU cores this process may really use: the container's CPU quota (cgroup v2 / v1) or the CPU affinity, if
+    either is smaller than the machine's core count. A small cloud container (e.g. 2 cores) often reports the host's
+    cores; running that many PyTorch threads on 2 cores makes every step slower."""
+    n = os.cpu_count() or 1
+    try:
+        n = min(n, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    for quota_file, period_file in (("/sys/fs/cgroup/cpu.max", None),
+                                    ("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "/sys/fs/cgroup/cpu/cpu.cfs_period_us")):
+        try:
+            with open(quota_file) as f:
+                parts = f.read().split()
+            if period_file:
+                with open(period_file) as f:
+                    parts = [parts[0], f.read().strip()]
+            if parts[0] not in ("max", "-1") and int(parts[1]) > 0:
+                n = min(n, max(1, int(int(parts[0]) / int(parts[1]))))
+            break
+        except (OSError, ValueError, IndexError):
+            continue
+    return n
+
+# Never more PyTorch threads than usable cores (only ever lowered, so a normal PC keeps PyTorch's own default)
+if available_cpus() < torch.get_num_threads():
+    torch.set_num_threads(available_cpus())
 
 # ── Model Architecture ─────────────────────────────────────────────────────────
 # ViT config (must match training) — from 04_gradcam_vit.ipynb
@@ -80,12 +109,14 @@ def load_model():
     try:
         if importlib.util.find_spec("timm") is None:
             return None, "The ViT backbone needs the 'timm' package (pip install timm)."
+        t0 = time.perf_counter()
         model = ViTAttentionMIL(sub_batch_size=8, pretrained=False)
         state = torch.load(path, map_location="cpu", weights_only=True)
         state = state.get("model_state_dict", state.get("state_dict", state))
         model.load_state_dict(state, strict=True)
         model.eval()
         model.requires_grad_(False)   # Grad-CAM only needs activation gradients
+        record("model load", time.perf_counter() - t0, f"once per server process; {torch.get_num_threads()} threads")
         return model, None
     except Exception as e:
         # Full detail to the log; a short reason to the user
@@ -105,20 +136,28 @@ def _warm_up_model(model):
         if _ANALYSIS_STARTED.is_set():
             return
         try:
-            with torch.inference_mode():
+            with timed("model warm-up pass"), torch.inference_mode():
                 feats = model.embed_patches(torch.zeros(8, 3, 224, 224))
                 model.predict_from_features(feats, torch.zeros(1, NUM_CLINICAL_FEATURES))
         except Exception as e:
             logging.getLogger("ummc.startup").warning("Model warm-up skipped: %s: %s", type(e).__name__, e)
 
+PRELOAD = {"done": False, "error": None}   # filled by the preload thread; read without waiting (preload_error)
+
+def preload_error():
+    """The model load error found by the background preload, or None (no error, or not finished yet). Never waits."""
+    return PRELOAD["error"] if PRELOAD["done"] else None
+
 def _preload_and_warm():
     """Preload thread: load the model (cached), one warm-up pass, then import the page libraries.
     Errors only go to the log."""
     try:
-        model, _ = load_model()
+        model, err = load_model()
+        PRELOAD.update(done=True, error=err)
         if model is not None:
             _warm_up_model(model)
     except Exception as e:
+        PRELOAD.update(done=True, error="The AI model could not be loaded (details are in the app log).")
         logging.getLogger("ummc.startup").warning("Model preload failed: %s: %s", type(e).__name__, e)
     try:   # import the page libraries now, so the first Home / About / analysis does not wait for them
         import pandas, cv2, plotly.express, plotly.graph_objects, altair   # noqa: F401

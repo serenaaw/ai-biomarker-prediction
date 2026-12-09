@@ -6,8 +6,8 @@ from config import (
     ABOUT_ACTIVE_BACKBONE, ABOUT_NUMBERS, ABOUT_TASKS, ATTN_SHARE_TOP_K, MAX_PATCHES, PATCH_SIZE, signup_enabled
 )
 from db import authenticate, create_account, get_db, hash_password, SIGNUP_ROLES
-from model import start_model_preload
-from xai import _overlay
+from perf import once, timed
+# model.py / xai.py (PyTorch) are imported where they are used, so the login page is shown without waiting for them
 from llm import marker_reliability, RELIABILITY_RULE
 from ui.components import clinical_input_names, render_logo, section_title, svg_icon
 from ui.styles import inject_theme_css, LOGIN_TITLE_CSS
@@ -22,6 +22,8 @@ def login_screen():
         '<p class="hero-sub">Biomarker prediction support system &nbsp;|&nbsp; UMMC</p><div class="rule"></div></div>',
         unsafe_allow_html=True)
     login_card()
+    once("first page shown (login)")
+    from model import start_model_preload   # imported after the page is drawn: PyTorch loads while the user signs in
     start_model_preload()   # model loads in the background while the user signs in
 
 def login_card():
@@ -44,7 +46,8 @@ def login_card():
                 if not uid or not pwd:
                     st.error("Please enter your Staff ID and Password.")
                     return
-                user = authenticate(uid, pwd)
+                with timed("login (password check)"):
+                    user = authenticate(uid, pwd)
                 if user:
                     st.session_state.update(auth=True, user=user, page="Home")
                     st.rerun()
@@ -238,7 +241,7 @@ def _ring(value, colour, size=118, lo=0.0, hi=1.0):
             f'<text x="60" y="58" text-anchor="middle" font-size="22" font-weight="800" fill="#5B2A4A">{value:.3f}</text>'
             f'<text x="60" y="77" text-anchor="middle" font-size="11" font-weight="600" fill="#6B5566">AUC</text></svg>')
 
-REL_COLOURS = {"higher": "#2E9E6B", "moderate": "#E8A23A", "low": "#C62828"}
+REL_COLOURS = {"High": "#2E9E6B", "Moderate": "#E8A23A", "Low": "#C62828"}
 
 def _about_performance(A, act):
     st.markdown('<div class="care-chip">' + svg_icon("alert", 16) + '<span><b>Read with care.</b> Research decision '
@@ -262,7 +265,7 @@ def _about_performance(A, act):
         ci_txt = f"95% CI {ci[0]:.3f} to {ci[1]:.3f}" if ci else "95% CI not available"
         tiles += (f'<div class="tile"><div class="tile-name">{term(t) if t != "Subtype" else term("Subtype", "subtype")}</div>'
                   f'{_ring(auc, REL_COLOURS[rel])}<div class="tile-ci">{ci_txt}</div>'
-                  f'<span class="rel rel-{rel}">Reliability: {rel}</span></div>')
+                  f'<span class="rel rel-{rel.lower()}">Reliability: {rel}</span></div>')
     st.markdown(f'<div class="tiles">{tiles}</div>', unsafe_allow_html=True)
     if det:
         b = det["bootstrap"]
@@ -310,6 +313,7 @@ def _heatmap_example_b64():
         return None
     orig = np.asarray(Image.open(HEATMAP_EXAMPLE[0]).convert("RGB"))
     cam = np.asarray(Image.open(HEATMAP_EXAMPLE[1]).convert("RGB"))
+    from xai import _overlay
     attn = _overlay(orig, np.full(orig.shape[:2], 1.0, dtype=np.float32))
     return [_thumb_b64(a) for a in (orig, attn, cam)]
 

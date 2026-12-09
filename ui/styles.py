@@ -302,7 +302,7 @@ abbr.term{text-decoration:underline dotted;text-underline-offset:3px;cursor:help
 .tile-ci{color:var(--muted);font-size:.76rem;margin-top:2px}
 .tile svg{display:block;margin:0 auto}
 .rel{display:inline-block;margin-top:8px;padding:3px 10px;border-radius:999px;font-size:.72rem;font-weight:700}
-.rel-higher{background:#DCF3EA;color:#14593C;border:1px solid #A7DCC5}
+.rel-high{background:#DCF3EA;color:#14593C;border:1px solid #A7DCC5}
 .rel-moderate{background:#FDF0D9;color:#7A4A00;border:1px solid #F1CE8E}
 .rel-low{background:#FDE7E7;color:#9B1C1C;border:1px solid #F5B7B7}
 .care-chip{display:inline-flex;align-items:center;gap:8px;background:#FDF0D9;border:1px solid #F1CE8E;color:#6B4100;

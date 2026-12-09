@@ -49,6 +49,14 @@ COMMON_FOLLOW_UP = [
     "Clinical review and breast imaging surveillance per local protocol.",
 ]
 
+# tonight-ready: management is one bullet per idea - surgery and axillary staging, radiotherapy (COMMON_LOCAL_TREATMENT),
+# systemic therapy ("management_considerations", one line per subtype) and germline BRCA testing (COMMON_BRCA_TESTING).
+# The report has no stage, so pre-operative (neoadjuvant), immune checkpoint inhibitor, BRCA-linked (PARP, platinum) and
+# other higher-risk options ("larger_or_node_positive") are shown only when the tumour is over 20 mm or the lymph nodes
+# are positive (management_items in pdf_report.py). Draft for clinical review.
+COMMON_BRCA_TESTING = ("Germline BRCA1/2 testing may be considered according to local criteria (for example age, family "
+                       "history or a triple-negative result); the result may inform options discussed by the MDT.")
+
 SUBTYPE_CONTENT = {
     "Luminal A": {
         "typical_features": [
@@ -58,18 +66,13 @@ SUBTYPE_CONTENT = {
             "Generally the molecular subtype with the most favourable outlook.",
         ],
         "confirmation_workup": None,
-        "management_considerations": COMMON_LOCAL_TREATMENT + [
-            "Endocrine therapy is the main systemic treatment class for hormone-receptor positive disease, if confirmed.",
-            "A genomic assay may be considered where the benefit of chemotherapy is uncertain.",
-            "Chemotherapy may be considered when risk features (for example nodal involvement or the genomic result) "
-            "suggest benefit; the MDT decides.",
-            # Draft for clinical review (K2)
-            "Luminal A disease is usually treated with endocrine therapy; chemotherapy often adds little benefit, and "
-            "a genomic assay may help decide, per local guideline.",
-            "Endocrine therapy is usually given for several years; extended endocrine therapy may be considered for "
-            "higher-risk disease, per the MDT.",
-            "For premenopausal patients at higher risk, ovarian function suppression may be considered with endocrine "
-            "therapy, per the MDT.",
+        "management_considerations": [
+            "If hormone-receptor positivity is confirmed, endocrine therapy is the main systemic treatment class; "
+            "chemotherapy often adds little benefit, and a genomic assay may help decide, per local guideline.",
+        ],
+        "larger_or_node_positive": [
+            "Chemotherapy, extended endocrine therapy or, before menopause, ovarian function suppression may be "
+            "considered, per the MDT.",
         ],
         "follow_up": COMMON_FOLLOW_UP + [
             # Draft for clinical review (K2)
@@ -84,15 +87,14 @@ SUBTYPE_CONTENT = {
             "Higher proliferation and often higher grade than Luminal A.",
         ],
         "confirmation_workup": None,
-        "management_considerations": COMMON_LOCAL_TREATMENT + [
-            "Endocrine therapy is the main systemic treatment class for hormone-receptor positive disease, if confirmed.",
-            "Chemotherapy is considered more often than for Luminal A; a genomic assay may help where its benefit is uncertain.",
-            # Draft for clinical review (K2)
-            "Luminal B disease is usually treated with endocrine therapy, and chemotherapy is often considered because "
-            "of higher proliferation, per local guideline.",
-            "For higher-risk disease, a CDK4/6 inhibitor with endocrine therapy may be considered, per local guideline.",
-            "If a germline BRCA1/2 pathogenic variant is found in higher-risk disease, the MDT may consider a PARP "
-            "inhibitor.",
+        "management_considerations": [
+            "If hormone-receptor positivity is confirmed, endocrine therapy is the main systemic treatment class; "
+            "chemotherapy is considered more often than for Luminal A, and a genomic assay may help where its benefit "
+            "is uncertain, per local guideline.",
+        ],
+        "larger_or_node_positive": [
+            "A CDK4/6 inhibitor with endocrine therapy may be considered, per local guideline.",
+            "If a germline BRCA1/2 pathogenic variant is found, the MDT may consider a PARP inhibitor.",
         ],
         "follow_up": COMMON_FOLLOW_UP + [
             # Draft for clinical review (K2)
@@ -107,15 +109,13 @@ SUBTYPE_CONTENT = {
             "Often higher grade.",
         ],
         "confirmation_workup": None,
-        "management_considerations": COMMON_LOCAL_TREATMENT + [
-            "If HER2 positivity is confirmed, anti-HER2 targeted therapy, usually combined with chemotherapy, is considered.",
-            "Pre-operative (neoadjuvant) systemic therapy may be considered for larger or node-positive tumours, per the MDT.",
-            "If the tumour is also hormone-receptor positive, endocrine therapy is considered as well.",
-            # Draft for clinical review (K2)
-            "HER2-positive disease is usually treated with HER2-targeted therapy combined with chemotherapy, if HER2 "
-            "is confirmed positive by IHC or ISH.",
-            "For stage II-III disease, pre-operative systemic therapy including HER2-targeted therapy is often "
-            "considered; the response at surgery may guide further HER2-targeted treatment, per local guideline.",
+        "management_considerations": [
+            "If HER2 positivity is confirmed by IHC or ISH, HER2-targeted therapy, usually combined with chemotherapy, "
+            "is considered; endocrine therapy is added if the tumour is also hormone-receptor positive.",
+        ],
+        "larger_or_node_positive": [
+            "Pre-operative (neoadjuvant) systemic therapy including HER2-targeted therapy may be considered; the "
+            "response at surgery may guide further HER2-targeted treatment, per local guideline.",
         ],
         "follow_up": COMMON_FOLLOW_UP + [
             "If anti-HER2 therapy is given, cardiac function monitoring is usually required, per local protocol.",
@@ -131,19 +131,15 @@ SUBTYPE_CONTENT = {
             "More common in younger patients and in carriers of a germline BRCA1 mutation.",
         ],
         "confirmation_workup": None,
-        "management_considerations": COMMON_LOCAL_TREATMENT + [
-            "Chemotherapy is the main systemic treatment class, if confirmed; pre-operative (neoadjuvant) treatment "
-            "may be considered, per the MDT.",
-            "Immunotherapy combined with chemotherapy may be considered for selected cases, per current guidelines "
-            "and local availability.",
-            "If a germline BRCA1/2 mutation is found, further targeted options may be discussed by the MDT.",
-            # Draft for clinical review (K2)
-            "Triple-negative disease is usually treated with chemotherapy-based systemic therapy; endocrine and "
-            "HER2-targeted therapy are not expected to help if ER, PR and HER2 are confirmed negative.",
-            "For stage II-III disease, pre-operative systemic therapy is often considered, and may include an immune "
-            "checkpoint inhibitor, per local guideline.",
-            "If a germline BRCA1/2 pathogenic variant is found, the MDT may consider additional options such as "
-            "platinum-based chemotherapy or a PARP inhibitor.",
+        "management_considerations": [
+            "If ER, PR and HER2 are confirmed negative, chemotherapy-based systemic therapy is the main treatment "
+            "class; endocrine and HER2-targeted therapy are not expected to help.",
+        ],
+        "larger_or_node_positive": [
+            "Pre-operative (neoadjuvant) systemic therapy may be considered, and may include an immune checkpoint "
+            "inhibitor, per local guideline.",
+            "If a germline BRCA1/2 pathogenic variant is found, the MDT may consider platinum-based chemotherapy or a "
+            "PARP inhibitor.",
         ],
         "follow_up": COMMON_FOLLOW_UP + [
             "Genetic counselling if germline testing is performed.",
@@ -165,10 +161,9 @@ CONDITIONAL_WORKUP = {
 for _name, _c in SUBTYPE_CONTENT.items():
     _c["confirmation_workup"] = confirmation_for(_name)
 
-# Every statement added by K2 for clinical review (the reviewer signs the header of this file)
-DRAFT_FOR_CLINICAL_REVIEW = [x for _c in SUBTYPE_CONTENT.values() for x in _c["management_considerations"] + _c["follow_up"]
-                             if x.startswith(("Luminal A disease", "Endocrine therapy is usually given",
-                                               "For premenopausal", "Late recurrence", "Luminal B disease",
-                                               "For higher-risk disease", "If a germline BRCA1/2 pathogenic",
-                                               "Recurrence can occur", "HER2-positive disease", "For stage II-III",
-                                               "Recurrence risk is highest", "Triple-negative disease"))]
+# Every management and follow-up statement for clinical review (the reviewer signs the header of this file)
+DRAFT_FOR_CLINICAL_REVIEW = ([COMMON_BRCA_TESTING]
+                             + [x for _c in SUBTYPE_CONTENT.values()
+                                for x in _c["management_considerations"] + _c["larger_or_node_positive"]]
+                             + [x for _c in SUBTYPE_CONTENT.values() for x in _c["follow_up"]
+                                if x.startswith(("Late recurrence", "Recurrence can occur", "Recurrence risk is highest"))])

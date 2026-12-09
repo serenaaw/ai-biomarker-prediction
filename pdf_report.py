@@ -1,7 +1,7 @@
 import os, io, time, logging
 from PIL import Image
 from config import (
-    ABOUT_NUMBERS, ABOUT_TASKS, active_metrics, BACKBONE_NAME, CLINICAL_DISPLAY, CONTRIB_CAPTION, her2_caution,
+    local_time, ABOUT_NUMBERS, ABOUT_TASKS, active_metrics, BACKBONE_NAME, CLINICAL_DISPLAY, CONTRIB_CAPTION, her2_caution,
     AI_SERVICE_NOTE, LOW_TISSUE_WARNING, N_CLIN_WORD, SUBTYPE_NOT_IMAGE_ONLY, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
@@ -11,13 +11,14 @@ from llm import (
     high_risk_features, marker_reliability, marker_status, needs_reliability_explainer, nodes_line,
     overall_confidence, OVERALL_CONFIDENCE_RULE, parse_interpretation, PROBABILITY_NOTE, provisional_impression,
     PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, RELIABILITY_RULE, report_facts, size_band_line, template_interpretation,
-    TEXT_ONLY_SOURCE_NOTE, validation_note
+    TEXT_ONLY_SOURCE_NOTE, validation_note, confidence_vs_accuracy_sentence, CAUSATION_SENTENCE,
+    larger_or_node_positive, larger_or_node_positive_lead, patch_quality
 )
 from llm import (confidence_very_low, coverage_flag, receptor_probability_label, TABLE_PROBABILITY_NOTE,
                  WITHHELD_DESCRIPTION, WITHHELD_MANAGEMENT, withhold_subtype_specific)
 from llm import patch_quality_flag, size_band, subtype_class_metrics
-from report_content import COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
-from ai_report import AI_SOURCE_LINE, ai_section, FIXED_LINE, parse_ai_summary, REJECTED_LINE
+from report_content import COMMON_BRCA_TESTING, COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
+from ai_report import AI_SOURCE_LINE, ai_section, FIXED_LINE, parse_ai_summary, REJECTED_LINE, service_note_text
 # Interpretation lines (fixed template order) and the AI sections that replace them
 INTERP_KEYS = ("what_was_predicted", "confidence_reasoning", "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement")
 INTERP_GROUP = ("narrative",) + INTERP_KEYS + ("patch_description", "patient_risk_features", "discordance_explanation")
@@ -27,7 +28,28 @@ def management_items(d):
     other than low confidence alone), only the subtype-independent lines are shown (report-fixes)."""
     if withhold_subtype_specific(d):
         return list(COMMON_LOCAL_TREATMENT) + [WITHHELD_MANAGEMENT]
-    return list(SUBTYPE_CONTENT.get(d["subtype"], {}).get("management_considerations", []))
+    c = SUBTYPE_CONTENT.get(d["subtype"], {})
+    items = list(COMMON_LOCAL_TREATMENT) + list(c.get("management_considerations", [])) + [COMMON_BRCA_TESTING]
+    extra = c.get("larger_or_node_positive", [])
+    if extra and larger_or_node_positive(d):    # tonight-ready: never for a tumour of 20 mm or less with N0
+        lead = larger_or_node_positive_lead(d)
+        items += [f"{lead}: {extra[0][0].lower()}{extra[0][1:]}"] + list(extra[1:])
+    return items
+
+PATCH_PLAIN_CLEAR = "The top patches look clear and contain tissue; they show where the model looked, not a diagnosis."
+PATCH_PLAIN_POOR = ("Most top patches are dark, blurred or low in tissue, so the highlighted areas may reflect image "
+                    "artefacts.")
+
+def patch_plain_sentence(gallery):
+    """One plain sentence about the top patches (no measurements), or None without patches."""
+    q = patch_quality(gallery)
+    if not q:
+        return None
+    return PATCH_PLAIN_POOR if len(q) >= 2 and sum(x["poor"] for x in q) >= 2 else PATCH_PLAIN_CLEAR
+
+def with_causation(text):
+    """The AI "clinical inputs" text keeps the fixed not-causation sentence."""
+    return text if "causation" in (text or "").lower() else f"{text.rstrip()} {CAUSATION_SENTENCE}"
 
 # ── PDF ────────────────────────────────────────────────────────────────────────
 PDF_NAVY, PDF_GREY, PDF_LIGHT = (31, 56, 100), (90, 90, 90), (232, 238, 247)
@@ -85,29 +107,24 @@ def workup_patient_lines(d):
     age = f"{float(d['age']):g}" if d.get("age") not in (None, "") else None
     def rec(key, name):
         p = d.get(f"{key}_c")
-        lbl = receptor_probability_label(d[key], p).replace(" (", " ").rstrip(")")     # "54.5% positive"
-        return f"{name} {marker_status(d[key], p)} ({lbl}, reliability {marker_reliability(name, p)})"
+        # tonight-ready: no percentages here (they are in sections 2-3)
+        return f"{name} {marker_status(d[key], p)} (reliability {marker_reliability(name, p)})"
     tumour = f"this {size} tumour ({band})" if size else "this tumour (size not provided)"
     out = []
     for item, _ in workup_rows(d):
         if item.startswith("ER and PR"):
-            t = (f"{rec('er', 'ER')} and {rec('pr', 'PR')} are model estimates with {level} overall confidence; "
-                 "IHC sets the hormone-receptor status.")
+            t = f"{rec('er', 'ER')} and {rec('pr', 'PR')} are model estimates; IHC sets the status."
         elif item.startswith("HER2"):
-            t = (f"{rec('her2', 'HER2')}, {level} overall confidence: IHC, with ISH if 2+, decides whether "
-                 "HER2-directed options apply.")
+            t = f"{rec('her2', 'HER2')}: IHC, with ISH if 2+, decides whether HER2-directed options apply."
         elif item.startswith("Ki-67"):
-            t = (f"Predicted {sub}, {grade}: Ki-67 separates Luminal A from Luminal B for this patient."
-                 if sub in ("Luminal A", "Luminal B") else
-                 f"Predicted {sub}, {grade}: Ki-67 records proliferation and is not needed to define {sub}.")
+            t = (f"Predicted {sub}: Ki-67 decides between Luminal A and Luminal B." if sub in ("Luminal A", "Luminal B")
+                 else f"Predicted {sub}, {grade}: optional for the subtype.")
         elif item.startswith("Histopathology"):
-            t = f"Confirms invasive carcinoma, the {grade} entered and the pathological size of {tumour}."
+            t = f"Confirms invasive carcinoma, the {grade} entered and the size of {tumour}."
         elif item.startswith("Germline BRCA"):
-            t = (f"Age {age or 'not provided'} with a predicted Triple Negative result: germline testing is usually "
-                 "considered at 60 or under, and the result may inform the MDT.")
+            t = f"Age {age or 'not provided'}: usually considered at 60 or under for a triple-negative result."
         elif item.startswith("Systemic staging"):
-            t = (f"Lymph nodes {nodes} with {tumour}, {grade}: staging imaging may be considered per local "
-                 "protocol.")
+            t = f"Lymph nodes {nodes}: may be considered per local protocol."
         else:
             t = f"Relevant to {tumour}, {grade}, lymph nodes {nodes}."
         if any(difflib.SequenceMatcher(None, t.lower(), o.lower()).ratio() > 0.85 for _, o in out):
@@ -214,7 +231,7 @@ class _ReportPDF:
         dens = d.get("density")
         fields = [
             ("Case ID", d.get("case_id") or d.get("file") or "N/A"), ("Patient ID", d.get("patient_id") or "N/A"),
-            ("Date", time.strftime("%Y-%m-%d %H:%M")), ("Reviewing clinician", clinician or "______________"),
+            ("Date", local_time() + " (MYT)"), ("Reviewing clinician", clinician or "______________"),
             ("Age", f"{int(d['age'])} years" if d.get("age") else "Not provided"),
             ("Tumour size", f"{int(d['tumour_size'])} mm" if d.get("tumour_size") else "Not provided"),
             ("Histological grade", {1: "Grade 1 (well diff.)", 2: "Grade 2 (moderately diff.)",
@@ -295,7 +312,9 @@ class _ReportPDF:
                 row.cell(_latin1(marker_status(d[key], p)), style=self.bold)
                 row.cell(receptor_probability_label(d[key], p))     # e.g. "94.1% (negative)"
                 row.cell(marker_reliability(key.upper(), p))
-        pdf.ln(1.5)
+        pdf.ln(1)
+        self.para(RELIABILITY_EXPLAINER, size=self._sizes()[0], h=self._sizes()[1])   # normal body size
+        pdf.ln(1)
         _, line = overall_confidence(d["subtype"], d.get("conf"), d.get("subtype_probs"))
         self.para(line, size=9.5, style="B", h=5)
         if flags:
@@ -305,8 +324,9 @@ class _ReportPDF:
     # ── 4. Interpretation ──
     def interpretation(self, items, source, d):
         self.heading("Interpretation", space=40)
-        if d.get("service_note"):                 # task 4: fixed text used because the AI service failed / timed out
-            self.para(AI_SERVICE_NOTE, size=self._sizes()[0], style="B", h=4.4, color=(140, 85, 0))
+        note = service_note_text(self.ai_report, self.style) if d.get("service_note") else None
+        if note:                                  # only when a fallback was used, naming the sections that fell back
+            self.para(note, size=self._sizes()[0], style="B", h=4.4, color=(140, 85, 0))
         self.banner(INTERP_GROUP)
         self.pdf.ln(0.5)
         size, h = self._sizes()
@@ -328,6 +348,10 @@ class _ReportPDF:
             self.pdf.ln(0.5 if self.compact else 0.8)
         for (label, body), key in zip(items, INTERP_KEYS):
             text, status = self.ai(key)
+            if text and key == "clinical_inputs":
+                text = with_causation(text)
+            if key == "confidence_reasoning":     # tonight-ready: confidence is not accuracy
+                text = f"{(text or body).rstrip()} {confidence_vs_accuracy_sentence()}"
             self.room(12)
             self.para(label, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
             self.para(text or body, size=size, h=h)
@@ -335,7 +359,8 @@ class _ReportPDF:
             self.pdf.ln(0.5 if self.compact else 0.8)
         if self.style == "detailed":
             patch, pstatus = self.ai("patch_description")
-            if patch:                             # AI only (needs the patch images)
+            patch = patch or patch_plain_sentence(d.get("gallery"))   # no measurements in the report
+            if patch:
                 self.room(12)
                 self.para("Patch description", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
                 self.para(patch, size=size, h=h)
@@ -550,7 +575,8 @@ class _ReportPDF:
                 row.cell(role, style=self.bold); row.cell(_latin1(name)); row.cell(""); row.cell("")
         pdf.ln(1.5)
         pdf.set_font("Helvetica", "", 8.5)
-        pdf.cell(0, 4.5, f"Report generated: {time.strftime('%Y-%m-%d %H:%M:%S')}", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 4.5, f"Report generated: {local_time('%Y-%m-%d %H:%M:%S')} (Malaysian time, UTC+8)",
+                 new_x="LMARGIN", new_y="NEXT")
         self.note(REPORT_DISCLAIMER + (" " + extra if extra else ""))
 
     def output(self):
@@ -577,9 +603,14 @@ def narrative_sections(d, summary, summary_source, style):
     add("MDT summary", "mdt_summary", "")
     add("Narrative", "narrative", "")
     for (label, body), key in zip(parse_interpretation(template_interpretation(report_facts(d))), INTERP_KEYS):
-        add(label, key, body)
+        text, status = ai_section(ai, style, key)
+        if text and key == "clinical_inputs":
+            text = with_causation(text)
+        if key == "confidence_reasoning":
+            text = f"{(text or body).rstrip()} {confidence_vs_accuracy_sentence()}"
+        out.append((label, text or body, mark(status)))
     if style == "detailed":
-        add("Patch description", "patch_description", "")
+        add("Patch description", "patch_description", patch_plain_sentence(d.get("gallery")) or "")
     lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
     hr = high_risk_features(d)
     if hr:

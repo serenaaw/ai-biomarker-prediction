@@ -1,17 +1,18 @@
 import io, logging
 import numpy as np
 from PIL import Image
-import torch
 from config import (
     CLINICAL_FEATURES, DISPLAY_MAX_W, get_setting, LUMINAL_UNDETERMINED, MAX_DECODE_PIXELS, MAX_PATCHES, NO_TISSUE_MSG, PATCH_SIZE, TILE_MIN_TILES,
     TILE_REFUSE_BELOW, TILE_SAT_THRESHOLD, TILE_TISSUE_FRAC, TILE_TISSUE_FRAC_RELAXED, TOO_LITTLE_TISSUE_MSG
 )
-from model import VIT_MEAN, VIT_STD
+# torch (and model.py, which needs it) is imported where it is used, so the login page and the report helpers that
+# import this module do not wait for PyTorch to load (several seconds on a small server).
 
 # ── Preprocessing ──────────────────────────────────────────────────────────────
 def _make_patch_transform(mean, std):
     """Same as torchvision T.Compose([ToPILImage(), Resize((224, 224)), ToTensor(), Normalize(mean, std)])
     (bit-identical, checked on 60 patches), without importing torchvision at start-up."""
+    import torch
     m = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1)
     s = torch.tensor(std, dtype=torch.float32).view(3, 1, 1)
     def transform(arr):
@@ -20,8 +21,16 @@ def _make_patch_transform(mean, std):
         return t.sub(m).div(s)
     return transform
 
-vit_transforms = _make_patch_transform(list(VIT_MEAN), list(VIT_STD))
-patch_transforms = vit_transforms
+_TRANSFORM = []
+
+def patch_transforms(arr):
+    """The ViT patch transform (built on first use; same values as before)."""
+    if not _TRANSFORM:
+        from model import VIT_MEAN, VIT_STD
+        _TRANSFORM.append(_make_patch_transform(list(VIT_MEAN), list(VIT_STD)))
+    return _TRANSFORM[0](arr)
+
+vit_transforms = patch_transforms
 
 def receptor_surrogate_subtype(er, pr, her2, ki67=None):
     """Surrogate subtype from receptor status, using the SAME rule that produced the
@@ -62,6 +71,7 @@ def build_clinical_tensor(clin, stats):
         mean, std = stats[k]
         v = raw[k]
         vec.append(0.0 if v is None else (float(v) - mean) / (std + 1e-8))
+    import torch
     return torch.tensor([vec], dtype=torch.float32)
 
 def max_slide_mp():

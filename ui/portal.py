@@ -1,24 +1,25 @@
 import streamlit as st
-import json, time, logging, html
+import gc, json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
     AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
-    TILE_REFUSE_BELOW
+    TILE_REFUSE_BELOW, get_setting, local_time
 )
 from db import (
     _csv_safe, admin_cases_df, admin_users_df, get_cached_summary, get_history, get_report_pdf, is_admin,
     next_patient_id, patient_id_exists, patient_id_owners, reviewing_clinician, save_patient, save_prediction,
     save_report_pdf, update_summary
 )
-from model import clinical_stats_or_error, load_model, wait_for_warm_up
+from model import clinical_stats_or_error, load_model, preload_error, start_model_preload, wait_for_warm_up
+from perf import record as perf_record, timed
 from preprocessing import (extract_tissue_patches, load_slide, lymph_display, lymph_status, receptor_surrogate_subtype,
                            SlideError)
 from inference import compute_input_contributions, extract_features, run_inference
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
-from ai_report import parse_ai_summary, service_note_needed
+from ai_report import parse_ai_summary, service_note_needed, service_note_text
 from ui.components import (
     AGE_RANGE, case_flags, case_image_uri, create_simple_pdf_report, encode_case_images, gallery_uris, get_base64,
     html_image, NODES_RANGE, render_flow, render_logo,
@@ -38,7 +39,7 @@ def render_admin_page(user):
                 '<div class="page-sub">Export cases and user accounts. Exports are generated on '
                 'request and are not logged.</div></div>', unsafe_allow_html=True)
     cases, users = admin_cases_df(), admin_users_df()
-    stamp = time.strftime("%Y%m%d_%H%M")
+    stamp = local_time("%Y%m%d_%H%M")
 
     if len(cases) and "created_at" in cases:
         dates = cases["created_at"].dropna()
@@ -99,7 +100,11 @@ def main_portal():
     import plotly.express as px
     import plotly.graph_objects as go
     inject_theme_css("main")
-    model, model_err = load_model()
+    start_model_preload()            # once per server process (normally already started by the login page)
+    if st.session_state.get("page", "Home") == "Slide Diagnosis":
+        model, model_err = load_model()   # only the analysis page waits for the model (loaded once per process)
+    else:
+        model, model_err = None, preload_error()   # never waits; shows a load failure already found
     stats, stats_err = clinical_stats_or_error()
     user  = st.session_state.get("user", {})
 
@@ -137,11 +142,7 @@ def main_portal():
                       type="primary" if is_active else "secondary", on_click=_go_to_page, args=(pg_key,))
 
         st.markdown("---")
-        if model is not None:
-            st.markdown(f'<div class="status-pill status-ok"><span class="status-dot"></span>'
-                        f'<div>AI model loaded<div class="status-sub">{BACKBONE_NAME} &middot; '
-                        f'weights verified</div></div></div>', unsafe_allow_html=True)
-        else:
+        if model_err:                 # only a failure is shown (no status card when the model is fine)
             st.markdown(f'<div class="status-pill status-err"><span class="status-dot"></span>'
                         f'<div>Model not loaded<div class="status-sub">{html.escape(str(model_err))}'
                         f'</div></div></div>', unsafe_allow_html=True)
@@ -192,7 +193,8 @@ def main_portal():
                     unsafe_allow_html=True)
         # ADMIN_USERS see every user's cases; everyone else (incl. old "specialist" rows) only their own
         history_admin = is_admin(user)
-        rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
+        with timed("DB Case History query"):
+            rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
 
         if rows:
             df        = pd.DataFrame(rows)
@@ -535,7 +537,7 @@ def main_portal():
             file_bytes = file.getvalue()
             run_key    = (hashlib.sha256(file_bytes).hexdigest(), json.dumps(clin, sort_keys=True))
             if st.session_state.get("run_key") != run_key:
-                with st.spinner("Running AI analysis — extracting patches, running inference, generating Grad-CAM..."):
+                with st.spinner("Analysing the slide. This can take about 1 to 4 minutes for a large slide. Please do not refresh or leave this page."):
                     try:
                         # A form opened at the same time by another user may have suggested the same
                         # ID; re-check before any work. The same user adding another slide is allowed.
@@ -547,20 +549,26 @@ def main_portal():
                                              "Go back to Patient Data and enter a unique ID.")
                         wait_for_warm_up()          # never overlaps the background warm-up pass
                         t0               = time.perf_counter()
-                        slide            = load_slide(file_bytes)
-                        patches          = extract_tissue_patches(slide)
+                        with timed("slide decode"):
+                            slide        = load_slide(file_bytes)
+                        with timed("tissue patches (crop)"):
+                            patches      = extract_tissue_patches(slide)
                         slide.pop("full").close()   # free the full-res image early
                         density          = slide["density"]
-                        feats            = extract_features(model, patches)
-                        res              = run_inference(model, feats, clin, stats)
-                        contributions    = compute_input_contributions(model, feats, res)   # None on error
-                        top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
-                                                               res["attn"], res["subtype_idx"], feats=feats)
-                        disp, scale      = slide["thumb"], slide["scale"]
-                        attn_map, heatmap, gallery = build_explanations(
-                            disp, scale, patches, res["attn"], top, cams, masks)
+                        with timed("inference (ViT features + heads)"):
+                            feats        = extract_features(model, patches)
+                            res          = run_inference(model, feats, clin, stats)
+                        with timed("input contributions"):
+                            contributions = compute_input_contributions(model, feats, res)   # None on error
+                        with timed("Grad-CAM + attention map"):
+                            top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
+                                                                   res["attn"], res["subtype_idx"], feats=feats)
+                            disp, scale  = slide["thumb"], slide["scale"]
+                            attn_map, heatmap, gallery = build_explanations(
+                                disp, scale, patches, res["attn"], top, cams, masks)
                         elapsed          = time.perf_counter() - t0
 
+                        _t_db = time.perf_counter()
                         pid = save_patient(
                             st.session_state["patient_id_saved"],
                             st.session_state["age_saved"],
@@ -573,11 +581,12 @@ def main_portal():
                             st.session_state["fhx_saved"],
                             user.get("staff_id","")
                         )
-                        case_id = f'{st.session_state["patient_id_saved"]}-{time.strftime("%Y%m%d-%H%M%S")}'
+                        case_id = f'{st.session_state["patient_id_saved"]}-{local_time("%Y%m%d-%H%M%S")}'
                         save_prediction(pid, case_id, res["er"], res["pr"], res["her2"],
                                         res["subtype"], res["conf"], f"{density}%",
                                         er_prob=res["er_c"], pr_prob=res["pr_c"],
                                         her2_prob=res["her2_c"], model_backbone=BACKBONE_NAME)
+                        perf_record("DB save patient + prediction", time.perf_counter() - _t_db)
 
                         st.session_state["data"] = {
                             "img": disp, "heatmap": heatmap, "attn_map": attn_map,
@@ -611,10 +620,15 @@ def main_portal():
                         }
                         # Pictures become data URIs now (no media route on Streamlit Cloud); the display arrays
                         # are released, so only the small encoded strings stay in the session
-                        encode_case_images(st.session_state["data"])
+                        with timed("image encoding (data URIs)"):
+                            encode_case_images(st.session_state["data"])
                         st.session_state["run_key"] = run_key
+                        perf_record("analysis total", elapsed)
                         st.toast(f"Analysis complete ({len(patches)} patches, {elapsed:.1f}s)",
                                  icon=":material/check_circle:")
+                        # free the large arrays (patches, features, Grad-CAM maps, thumbnail) before the page is drawn
+                        del slide, patches, feats, top, cams, masks, disp, attn_map, heatmap
+                        gc.collect()
 
                     except SlideError as e:          # problem with the image: message is user-facing
                         st.error(f"Analysis failed: {e}")
@@ -820,7 +834,7 @@ def main_portal():
             is_template = data.get("summary_source") == TEMPLATE_SOURCE
 
             def run_summary():
-                with st.spinner("Writing the report sections via AI..."):
+                with st.spinner("Writing the report sections via AI (up to about 45 seconds)..."),                         timed("AI report (Gemini calls + checks)"):
                     summary, source, err = generate_ai_summary(
                         data["er"], data["pr"], data["her2"],
                         display_sub, data["conf"], data["density"],
@@ -869,6 +883,7 @@ def main_portal():
             if data["summary"] and detailed_key in pdf_cache:
                 detailed_pdf = pdf_cache[detailed_key]
             elif data["summary"]:
+                _t_pdf = time.perf_counter()
                 detailed_pdf = pdf_cache[detailed_key] = create_pdf_report(
                     data.get("case_id", data["file"]), data["er"], data["pr"], data["her2"], display_sub,
                     data["conf"], data["density"], doc_name, data["summary"],
@@ -890,9 +905,11 @@ def main_portal():
                 )
                 # Keep a copy in the DB so it can be re-downloaded from Case History
                 # Hash the content, not the bytes (the PDF embeds a timestamp that changes every rerun)
+                perf_record("PDF detailed", time.perf_counter() - _t_pdf)
                 pdf_hash = hashlib.sha256(f'{doc_name}|{data["summary"]}'.encode()).hexdigest()
                 if data.get("patient_db_id") and data.get("saved_pdf_hash") != pdf_hash:
-                    save_report_pdf(data["patient_db_id"], detailed_pdf)
+                    with timed("DB save report PDF"):
+                        save_report_pdf(data["patient_db_id"], detailed_pdf)
                     data["saved_pdf_hash"] = pdf_hash
 
             # One Gemini call per click: a click only queues a request when none is pending or
@@ -902,6 +919,12 @@ def main_portal():
                 ss = st.session_state
                 if ss.get("summary_req", 0) == ss.get("summary_done", 0) and not ss.get("summary_running"):
                     ss["summary_req"] = ss.get("summary_req", 0) + 1
+            # The AI report starts by itself the first time the report stage opens for this case (the results and
+            # explanation pages never wait for it). Once per case; Regenerate stays a click. AUTO_AI_REPORT=0 turns it off.
+            if (data["summary"] is None and not data.get("_auto_ai_requested")
+                    and (get_setting("AUTO_AI_REPORT", "1") or "1").strip().lower() not in ("0", "false", "no", "off")):
+                data["_auto_ai_requested"] = True
+                _request_summary()
             summary_busy = (st.session_state.get("summary_req", 0) != st.session_state.get("summary_done", 0)
                             or st.session_state.get("summary_running", False))
 
@@ -913,7 +936,8 @@ def main_portal():
                     def _simple_pdf():
                         # Built on the first click (not when the page opens), then reused
                         if simple_key not in pdf_cache:
-                            pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
+                            with timed("PDF simple"):
+                                pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
                         return pdf_cache[simple_key]
                     st.download_button(
                         "Download PDF", data=_simple_pdf,
@@ -946,8 +970,10 @@ def main_portal():
 
             # ── Summary status ──
             if data["summary"]:
-                if is_template and data.get("service_note"):
-                    st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)} Click Regenerate '
+                _note = (service_note_text(parse_ai_summary(data["summary"], data.get("summary_source")), style)
+                         if data.get("service_note") else None)
+                if is_template and _note:
+                    st.markdown(f'<div class="notice notice-warn">{html.escape(_note)} Click Regenerate '
                                 'summary to try again.</div>', unsafe_allow_html=True)
                 elif is_template:
                     st.markdown('<div class="notice notice-warn">AI summary unavailable: Gemini failed or its '
@@ -961,8 +987,8 @@ def main_portal():
                                 f'{html.escape(data.get("summary_source", "Gemini API"))}'
                                 + (f'; {_kept} section(s) failed a check and use the fixed template' if _kept else '')
                                 + '</div>', unsafe_allow_html=True)
-                    if data.get("service_note"):
-                        st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)}</div>',
+                    if _note:
+                        st.markdown(f'<div class="notice notice-warn">{html.escape(_note)}</div>',
                                     unsafe_allow_html=True)
 
             # ── Preview ──

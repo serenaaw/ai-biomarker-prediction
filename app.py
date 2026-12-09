@@ -26,6 +26,22 @@ from db import (
     get_report_pdf, init_db, init_db_once, next_patient_id, patient_id_exists, save_patient, save_prediction,
     SIGNUP_ROLES, update_summary
 )
+from ui.screens import change_password_screen, login_screen
+
+# ── Run ──
+# The login page is drawn first; the heavy modules (PyTorch model, slide processing, reports) are imported after it,
+# so a new visitor sees the page while they load. Every name stays defined here, as before.
+init_db_once(os.path.abspath(DB_PATH))
+if "auth" not in st.session_state:
+    st.session_state["auth"] = False
+_portal = False
+if not st.session_state["auth"]:
+    login_screen()
+elif (st.session_state.get("user") or {}).get("must_change_password"):
+    change_password_screen()          # blocks every portal page until the password is changed
+else:
+    _portal = True
+
 from model import _ANALYSIS_STARTED, _warm_up_model, load_clinical_stats, load_model, VIT_DIM, wait_for_warm_up
 from preprocessing import build_clinical_tensor, extract_tissue_patches, load_slide
 from inference import compute_input_contributions, extract_features, run_inference
@@ -37,16 +53,7 @@ from llm import (
 )
 from pdf_report import create_pdf_report
 from ui.components import case_flags, create_simple_pdf_report
-from ui.screens import change_password_screen, login_screen
 from ui.portal import main_portal
 
-# ── Run ────────────────────────────────────────────────────────────────────────
-init_db_once(os.path.abspath(DB_PATH))
-if "auth" not in st.session_state:
-    st.session_state["auth"] = False
-if not st.session_state["auth"]:
-    login_screen()
-elif (st.session_state.get("user") or {}).get("must_change_password"):
-    change_password_screen()          # blocks every portal page until the password is changed
-else:
+if _portal:
     main_portal()
