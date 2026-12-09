@@ -252,6 +252,32 @@ def risk_word_problems(text, facts):
             bad.append(sent.strip()[:80])
     return bad
 
+# risk-def: "high-risk" / "high risk" only for the features the software's own rule flags (high_risk_features in
+# FACTS: grade 3, more than 2 positive lymph nodes, age 40 or under). A tumour size, N+(1-2) or N0, a grade below 3 or
+# an age over 40 called high-risk is rejected (one retry, then the fixed text for that section).
+_HIGH_RISK_RE = re.compile(r"\bhigh[- ]risk\b", re.I)
+_NO_HIGH_RISK_RE = re.compile(r"\b(?:no|not|none|without|neither|nor)\b[\s\w-]{0,25}\bhigh[- ]risk|"
+                              r"\bhigh[- ]risk\s+features?\s*(?::|are|were|is)?\s*(?:none|absent|not present)", re.I)
+_HR_FEATURE_RES = {     # feature mentioned in the sentence -> the flag in high_risk_features that allows it
+    "tumour size": (re.compile(r"\bsize\b|\b\d+(?:\.\d+)?\s*mm\b|\b(?:large|larger|big|bigger)\s+tumou?r", re.I), None),
+    "lymph nodes": (re.compile(r"\bnod(?:e|es|al)\b|\bN\+|\bN[0-3]\b|node-positive", re.I), "positive lymph nodes"),
+    "grade": (re.compile(r"\bgrade\b", re.I), "grade 3"),
+    "age": (re.compile(r"\bage\b|\baged\b|\byears?\b|\byoung", re.I), "age 40 or under"),
+}
+
+def high_risk_word_problems(text, facts):
+    """[(feature, sentence)] for sentences calling something high-risk that the software's rule does not flag."""
+    flags = " ".join(facts.get("patient", {}).get("high_risk_features") or []).lower()
+    bad = []
+    for sent in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        if not _HIGH_RISK_RE.search(sent) or _NO_HIGH_RISK_RE.search(sent):
+            continue
+        for feature, (pat, flag) in _HR_FEATURE_RES.items():
+            if pat.search(sent) and not (flag and flag in flags):
+                bad.append((feature, sent.strip()[:80]))
+                break
+    return bad
+
 def receptor_percentages(text, facts):
     """Receptor probabilities (as in FACTS) written in the text, ignoring numbers that are also other facts."""
     rec = facts.get("receptors", {})
@@ -280,6 +306,10 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     risky = risk_word_problems(text, facts)
     if risky:
         problems.append(("risk_factor", "a tumour of 20 mm or less, or N0, called a risk factor: " + risky[0]))
+    high = high_risk_word_problems(text, facts)
+    if high:
+        problems.append(("high_risk_not_flagged", f"{high[0][0]} called high-risk, but only grade 3, more than 2 "
+                         "positive lymph nodes or age 40 or under are high-risk features: " + high[0][1]))
     if _PATHOLOGIC_RE.search(text):
         problems.append(("pathologic", "'" + _PATHOLOGIC_RE.search(text).group(0) + "' is not in the input"))
     morph = _MORPH_RE.search(_ASCO_NUCLEI_RE.sub(" ", text))     # the ASCO/CAP IHC cut-off wording is not morphology

@@ -49,8 +49,11 @@ RULES
 14. Pre-operative (neoadjuvant) therapy, immune checkpoint inhibitors or other immunotherapy, PARP inhibitors,
    platinum, CDK4/6 inhibitors, ovarian function suppression and extended endocrine therapy may be named only
    if tumour_over_20mm_or_node_positive is true (they are then in CONTENT_BANK).
-15. Only grade 3, positive lymph nodes, a tumour over 20 mm or the listed high_risk_features may be called
-   risk features. Never call a tumour of 20 mm or less, or N0, a risk factor.
+15. Write "high-risk" or "high risk" only for the features listed in high_risk_features (grade 3, more than 2
+   positive lymph nodes, age 40 or under). Never call anything else high-risk: not the tumour size (even over
+   20 mm), not N+(1-2) or N0, not a grade below 3, not an age over 40. A tumour over 20 mm or positive nodes may
+   be named as the reason the options apply, without calling them high-risk. If high_risk_features is empty, say
+   that no high-risk features were entered. Never call a tumour of 20 mm or less, or N0, a risk factor.
 16. Write the lymph nodes exactly as entered (for example "Lymph nodes N0"). Never write "pathological",
    "pathologically" or "pathologic". Make no morphological claims (for example "cellular tissue regions").
 17. The ER, PR and HER2 percentages appear only in impression and mdt_summary. Everywhere else name the
