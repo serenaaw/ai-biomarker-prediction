@@ -20,7 +20,8 @@ from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
 from ai_report import parse_ai_summary, service_note_needed
 from ui.components import (
-    AGE_RANGE, case_flags, create_simple_pdf_report, get_base64, NODES_RANGE, render_flow, render_logo,
+    AGE_RANGE, case_flags, case_image_uri, create_simple_pdf_report, encode_case_images, gallery_uris, get_base64,
+    html_image, NODES_RANGE, render_flow, render_logo,
     render_receptor_cards, render_subtype_bars, render_subtype_reference, render_summary_strip,
     simple_report_sections, svg_icon, TUMOUR_RANGE
 )
@@ -608,6 +609,9 @@ def main_portal():
                             "bag_thumbs":     [cv2.resize(p, (72, 72), interpolation=cv2.INTER_AREA)
                                                for p, _, _ in patches],
                         }
+                        # Pictures become data URIs now (no media route on Streamlit Cloud); the display arrays
+                        # are released, so only the small encoded strings stay in the session
+                        encode_case_images(st.session_state["data"])
                         st.session_state["run_key"] = run_key
                         st.toast(f"Analysis complete ({len(patches)} patches, {elapsed:.1f}s)",
                                  icon=":material/check_circle:")
@@ -628,10 +632,6 @@ def main_portal():
             data = st.session_state["data"]
             flags = case_flags(data)
             render_summary_strip(data, flags)
-            # Continue button directly under the result summary, so it is on screen at 1366x768 without scrolling
-            with st.container(key="cta_xai_top"):
-                st.button("Continue to Explanation (XAI)", key="sd_next_xai", icon=":material/arrow_forward:",
-                          type="primary", width="stretch", on_click=_go_to_page, args=("XAI Visualization",))
             if data.get("downscale", 1) > 1:
                 w0, h0 = data["orig_size"]
                 st.warning(f"This slide is {w0:,}×{h0:,} px — too large to load at full resolution "
@@ -643,11 +643,8 @@ def main_portal():
             render_receptor_cards(data)
             col_img, col_res = st.columns([1.1, 1])
             with col_img:
-                st.markdown('<div class="magnifier-container">', unsafe_allow_html=True)
-                st.image(data["img"],
-                         caption=f"Specimen: {data['file']} (Hover to magnify)",
-                         width="stretch")
-                st.markdown('</div>', unsafe_allow_html=True)
+                st.markdown(html_image(case_image_uri(data, "img"), f"Specimen: {data['file']} (Hover to magnify)",
+                                       alt="Specimen", wrap_class="magnifier-container"), unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="heatmap-legend">'
                     f'Patient: <b>{html.escape(str(data["patient_id"]))}</b> &nbsp;|&nbsp; '
@@ -690,20 +687,17 @@ def main_portal():
         render_flow(4 if "data" in st.session_state else 2)
 
         if "data" in st.session_state:
-            with st.container(key="cta_report_top"):
-                st.button("Continue to Medical Report", key="xai_next_report", icon=":material/arrow_forward:",
-                          type="primary", width="stretch", on_click=_go_to_page, args=("Medical Report",))
             data = st.session_state["data"]
             c1, c2, c3 = st.columns(3)
             with c1:
-                st.image(data["img"], caption="Input slide", width="stretch")
+                st.markdown(html_image(case_image_uri(data, "img"), "Input slide"), unsafe_allow_html=True)
                 st.markdown(
                     '<div class="heatmap-legend"><b>Original specimen</b> as uploaded.</div>',
                     unsafe_allow_html=True
                 )
             with c2:
-                st.image(data["attn_map"], caption="MIL attention map (all patches)",
-                         width="stretch")
+                st.markdown(html_image(case_image_uri(data, "attn_map"), "MIL attention map (all patches)"),
+                            unsafe_allow_html=True)
                 st.markdown(
                     '<div class="heatmap-legend"><b>Attention</b> — each analysed patch coloured by '
                     'its MIL attention weight (min–max scaled): '
@@ -714,8 +708,8 @@ def main_portal():
                     unsafe_allow_html=True
                 )
             with c3:
-                st.image(data["heatmap"], caption=f"Grad-CAM for '{data['subtype']}' (top patches)",
-                         width="stretch")
+                st.markdown(html_image(case_image_uri(data, "heatmap"), f"Grad-CAM for '{data['subtype']}' (top patches)"),
+                            unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="heatmap-legend"><b>Grad-CAM</b> — gradient of the predicted '
                     f'<b>{data["subtype"]}</b> logit w.r.t. {GRADCAM_LAYER}, on the top '
@@ -733,11 +727,10 @@ def main_portal():
             st.markdown("---")
             st.subheader("Top-attention patches with Grad-CAM")
             cols = st.columns(len(data["gallery"]))
-            for col, g in zip(cols, data["gallery"]):
+            for col, g, (u_patch, u_cam) in zip(cols, data["gallery"], gallery_uris(data)):
                 with col:
-                    st.image(g["patch"],   caption=f"#{g['rank']} attn {g['attn']:.3f}",
-                             width="stretch")
-                    st.image(g["overlay"], caption="Grad-CAM", width="stretch")
+                    st.markdown(html_image(u_patch, f"#{g['rank']} attn {g['attn']:.3f}")
+                                + html_image(u_cam, "Grad-CAM"), unsafe_allow_html=True)
             if data.get("attn_vals"):
                 st.markdown(f"**{attention_share_note(data['attn_vals'])}**")
 
@@ -1005,9 +998,6 @@ def main_portal():
                 st.markdown('<div class="custom-info"><strong>No AI summary yet</strong><br>Click '
                             '<b>Generate AI summary</b> to create the detailed explanation. The simple '
                             'report is available without it.</div>', unsafe_allow_html=True)
-            # Last step: no "Continue"; same action as the sidebar "New Case"
-            st.button("Start a new case", key="mr_new_case", icon=":material/add_circle:", width="stretch",
-                      on_click=_new_case)
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Found</strong>'

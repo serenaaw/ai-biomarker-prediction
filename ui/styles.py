@@ -72,6 +72,9 @@ _MAIN_CSS = """
 .magnifier-container{overflow:hidden;border-radius:14px;border:1px solid #F3DCE6;cursor:crosshair;background:#FFFFFF}
 .magnifier-container img{transition:transform .5s ease}
 .magnifier-container img:hover{transform:scale(2.2)}
+.case-fig{margin:0 0 6px}
+.case-fig-cap{font-size:.8rem;color:#6B5566;text-align:center;margin-top:4px}
+.img-missing{padding:18px 12px;border:1px dashed #E7C3D3;border-radius:12px;color:#6B5566;font-size:.85rem;text-align:center;background:#FFFFFF}
 /* Notices */
 .notice{border-radius:12px;padding:11px 15px;font-size:.88rem;margin:4px 0 14px;display:flex;gap:10px;align-items:center}
 .notice-ok{background:#ECFDF3;border:1px solid #BBF7D0;color:#14532D}
