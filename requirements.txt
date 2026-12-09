@@ -12,6 +12,7 @@ pandas==3.0.3
 plotly==6.7.0
 python-dotenv==1.2.2
 google-genai==2.32.0
+psycopg[binary]==3.2.13   # optional hosted PostgreSQL (DATABASE_URL); binary wheels for Python 3.13 Windows/Linux
 timm==1.0.31               # ViT-S/16 backbone
 
 # PyTorch, CPU-only build (from the extra index above)

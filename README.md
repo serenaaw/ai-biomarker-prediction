@@ -42,3 +42,28 @@ variable is not set.
 uploaded. **On a cloud host without persistent storage, the database resets every time the app
 restarts:** accounts, cases and saved reports are lost. Accounts still using an old unsalted
 password hash must choose a new password at their next login.
+
+#### Persistent database (optional): hosted PostgreSQL via `DATABASE_URL`
+
+If the `DATABASE_URL` setting is set, the app stores accounts, cases and saved PDF reports in a hosted
+PostgreSQL database instead of `hospital.db`, so nothing is lost when Streamlit Cloud restarts. If it is
+not set, the app uses `hospital.db` exactly as before.
+
+1. Create a free database at [neon.tech](https://neon.tech): new project (PostgreSQL 17, a region near
+   your users), then **Connection details** and copy the connection string. It looks like
+   `postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require` (keep `sslmode=require`).
+2. Put it in **one** place, never in the repository:
+   - local runs: a line `DATABASE_URL=postgresql://...` in `.env` (git-ignored);
+   - Streamlit Cloud: **App settings > Secrets**, a line `DATABASE_URL = "postgresql://..."`.
+3. Start the app. The tables are created automatically on the first connection. The free tier sleeps
+   after about 5 minutes without use; the app retries the connection a few times while it wakes up.
+4. Check it: `.venv\Scripts\python tools\check_postgres.py` creates one throw-away account and case
+   with a PDF, reads them back, deletes only its own rows and prints PASS or FAIL.
+5. Optional: copy an existing SQLite database into it (adds only; never deletes; safe to repeat):
+   `.venv\Scripts\python tools\export_sqlite_to_postgres.py --sqlite hospital.db`
+   Password hashes are copied unchanged, so existing passwords keep working.
+
+**The connection string contains the database password. Never commit it, paste it into an issue or
+share a screenshot of it.** If it leaks, reset the password in the Neon console. The app and the tools
+never print it. The QA suite never uses `DATABASE_URL`; the PostgreSQL tests read `TEST_DATABASE_URL`
+only (use a separate, empty test database for that). `create_user.py` works on the local SQLite file only.
