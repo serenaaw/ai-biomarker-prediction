@@ -9,8 +9,9 @@ save_prediction, update_summary, save_report_pdf).
 Usage (run from anywhere; paths are resolved against the project folder):
     .venv\\Scripts\\python tools\\seed_demo.py --db COPY.db --manifest MANIFEST.csv --password-file FILE
 
-  --db             database to seed. The project's real hospital.db is refused unless
-                   --confirm-real-db "go real DB" is also given.
+  --db             SQLite file to seed (always SQLite, even if DATABASE_URL is set), or the word "postgres" to seed
+                   the PostgreSQL database in DATABASE_URL. The project's real hospital.db and "postgres" are refused
+                   unless --confirm-real-db "go real DB" is also given.
   --manifest       local, git-ignored CSV: patient_id, image, age, tumour_size_mm, grade, lymph_nodes, kind, report
                    patient_id   DEMO-xx (anything else is refused)
                    image        path to the slide JPG (its file name is never stored; the case stores DEMO-xx.jpg)
@@ -107,26 +108,40 @@ def main():
     a = parse_args()
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
-    db_file = Path(a.db)
-    if not db_file.is_file():
-        sys.exit("Database not found; this script never creates a new database.")
-    if same_file(db_file, REAL_DB) and a.confirm_real_db != CONFIRM:
-        sys.exit(f'Refused: {db_file} is the real database. Re-run with --confirm-real-db "{CONFIRM}" '
-                 "after backing it up.")
+    pg = a.db.strip().lower() == "postgres"
+    db_file = None if pg else Path(a.db)
+    if pg:
+        if a.confirm_real_db != CONFIRM:
+            sys.exit(f'Refused: "postgres" is the hosted database. Re-run with --confirm-real-db "{CONFIRM}".')
+    else:
+        if not db_file.is_file():
+            sys.exit("Database not found; this script never creates a new database.")
+        if same_file(db_file, REAL_DB) and a.confirm_real_db != CONFIRM:
+            sys.exit(f'Refused: {db_file} is the real database. Re-run with --confirm-real-db "{CONFIRM}" '
+                     "after backing it up.")
     rows = read_manifest(a.manifest)
 
     from dotenv import load_dotenv
     load_dotenv(ROOT / ".env", override=True)
     import db
-    db.DB_PATH = str(db_file.resolve())                 # every db.py helper now uses this file
+    if pg:
+        from config import get_setting
+        url = (get_setting("DATABASE_URL", "") or "").strip()
+        if not url:
+            sys.exit("DATABASE_URL is not set.")
+        db.use_postgres(url)                            # never printed
+        db.init_db()                                    # tables created on first connection
+    else:
+        db.use_sqlite(str(db_file.resolve()))           # this file only, whatever DATABASE_URL says
     conn = db.get_db()
-    cols = {t: {r["name"] for r in conn.execute(f"PRAGMA table_info({t})")} for t in ("users", "patients", "predictions")}
+    cols = {t: db.table_columns(conn, t) for t in ("users", "patients", "predictions")}
     conn.close()
     if not {"report_role", "full_name", "must_change_password"} <= cols["users"] or \
        not {"report_pdf", "summary_prompt_version", "er_prob", "model_backbone"} <= cols["predictions"]:
         sys.exit("Database schema is older than the app; open it once with the app (init_db) first.")
 
-    print(f"backup: {backup(db_file).name}")
+    if not pg:                                          # PostgreSQL: rows are only added, never changed or deleted
+        print(f"backup: {backup(db_file).name}")
 
     # ── account (same function as the sign-up form) ──
     conn = db.get_db()
