@@ -19,8 +19,8 @@ RULES
    likely. Say plainly that the AI result is indeterminate and should not be relied on, and write no
    subtype-specific management (management_discussion stays general: surgery, axillary staging,
    radiotherapy, decisions after confirmed ER, PR, HER2 and Ki-67).
-5. Patches: in one or two plain sentences say only whether the patches look clear or are dark, blurred or
-   low in tissue. No numbers, and no morphology (cells, cellular regions, nuclei, glands, stroma). Never grade
+5. Patches: describe only what is visible, in one or two plain sentences: say only whether the patches
+   look clear or are dark, blurred or low in tissue. No numbers, and no morphology (cells, cellular regions, nuclei, glands, stroma). Never grade
    the tumour, count cells or claim a diagnosis.
 6. Write plain clinical English with plain labels. Never write field names, variable names or anything with
    an underscore. No markdown, bullets, headings, emoji, or the words "certain" or "guarantee".
