@@ -19,8 +19,9 @@ RULES
    likely. Say plainly that the AI result is indeterminate and should not be relied on, and write no
    subtype-specific management (management_discussion stays general: surgery, axillary staging,
    radiotherapy, decisions after confirmed ER, PR, HER2 and Ki-67).
-5. Patches: describe only what is visible. Say plainly when a patch shows stroma, blur, a dark edge or
-   background. Never grade the tumour, count cells or claim a diagnosis.
+5. Patches: in one or two plain sentences say only whether the patches look clear or are dark, blurred or
+   low in tissue. No numbers, and no morphology (cells, cellular regions, nuclei, glands, stroma). Never grade
+   the tumour, count cells or claim a diagnosis.
 6. Write plain clinical English with plain labels. Never write field names, variable names or anything with
    an underscore. No markdown, bullets, headings, emoji, or the words "certain" or "guarantee".
 7. Return only JSON that matches the schema. Leave a key out (or empty) rather than guess. Respect the
@@ -38,9 +39,19 @@ RULES
    reliability), state top1_attention_share (how much of the attention the top patch carries) and say which
    marker to confirm first (confirm_first, with the word "first"). For indeterminate cases give the same
    detail without presenting the subtype as likely.
-11. patch_description: top_patches gives software measures for each patch (tissue fraction, mean
-   brightness, blur). If patches_mostly_poor is true, say that most top patches are dark, blurred or low in
+11. patch_description: top_patches says for each patch whether it is dark, blurred or low in tissue. If
+   patches_mostly_poor is true, say that most top patches are dark, blurred or low in
    tissue and that the explanation may reflect image artefacts; do not describe tumour cells, nests or sheets.
 12. follow_up_plan: the pending tests, who reviews them (the reporting pathologist and the MDT), what happens
    if the laboratory disagrees (the laboratory result takes precedence), and the follow-up pattern from
    CONTENT_BANK.
+13. There is no stage in FACTS: never write a stage (for example "stage II-III").
+14. Pre-operative (neoadjuvant) therapy, immune checkpoint inhibitors or other immunotherapy, PARP inhibitors,
+   platinum, CDK4/6 inhibitors, ovarian function suppression and extended endocrine therapy may be named only
+   if tumour_over_20mm_or_node_positive is true (they are then in CONTENT_BANK).
+15. Only grade 3, positive lymph nodes, a tumour over 20 mm or the listed high_risk_features may be called
+   risk features. Never call a tumour of 20 mm or less, or N0, a risk factor.
+16. Write the lymph nodes exactly as entered (for example "Lymph nodes N0"). Never write "pathological",
+   "pathologically" or "pathologic". Make no morphological claims (for example "cellular tissue regions").
+17. The ER, PR and HER2 percentages appear only in impression and mdt_summary. Everywhere else name the
+   receptor result and its reliability (High, Moderate or Low) without the percentage.

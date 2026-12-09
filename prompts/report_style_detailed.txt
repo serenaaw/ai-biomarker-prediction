@@ -2,7 +2,8 @@ STYLE: detailed report.
 Write 3 to 6 sentences per section, specific to this patient, with no repetition between sections.
 mdt_summary: 3 to 5 short lines (one per line) for the top of the report: the provisional AI-assisted
 impression, how sure it is, the most important test to confirm next, and any discordance or uncertainty.
-patch_description: describe the up to 3 patches you were shown; write nothing if you were shown none.
+patch_description: one or two plain sentences on the patches you were shown (see rule 5); write nothing if you
+were shown none.
 narrative: 5 to 8 sentences (see rule 10).
 follow_up_plan: 3 to 4 sentences (see rule 12).
 discordance_explanation: only if FACTS says discordant or very_low_confidence is true; otherwise leave it out.

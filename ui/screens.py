@@ -241,7 +241,7 @@ def _ring(value, colour, size=118, lo=0.0, hi=1.0):
             f'<text x="60" y="58" text-anchor="middle" font-size="22" font-weight="800" fill="#5B2A4A">{value:.3f}</text>'
             f'<text x="60" y="77" text-anchor="middle" font-size="11" font-weight="600" fill="#6B5566">AUC</text></svg>')
 
-REL_COLOURS = {"higher": "#2E9E6B", "moderate": "#E8A23A", "low": "#C62828"}
+REL_COLOURS = {"High": "#2E9E6B", "Moderate": "#E8A23A", "Low": "#C62828"}
 
 def _about_performance(A, act):
     st.markdown('<div class="care-chip">' + svg_icon("alert", 16) + '<span><b>Read with care.</b> Research decision '
@@ -265,7 +265,7 @@ def _about_performance(A, act):
         ci_txt = f"95% CI {ci[0]:.3f} to {ci[1]:.3f}" if ci else "95% CI not available"
         tiles += (f'<div class="tile"><div class="tile-name">{term(t) if t != "Subtype" else term("Subtype", "subtype")}</div>'
                   f'{_ring(auc, REL_COLOURS[rel])}<div class="tile-ci">{ci_txt}</div>'
-                  f'<span class="rel rel-{rel}">Reliability: {rel}</span></div>')
+                  f'<span class="rel rel-{rel.lower()}">Reliability: {rel}</span></div>')
     st.markdown(f'<div class="tiles">{tiles}</div>', unsafe_allow_html=True)
     if det:
         b = det["bootstrap"]

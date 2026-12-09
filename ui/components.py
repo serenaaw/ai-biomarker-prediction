@@ -12,7 +12,7 @@ from pdf_report import (_report_flags, create_simple_report, management_items, M
                         REPORT_STATUS, workup_rows)
 from llm import coverage_flag, patch_quality_flag, receptor_probability_label
 from llm import (discordance, high_risk_features, needs_reliability_explainer, nodes_line, provisional_impression,
-                 PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, size_band_line)
+                 PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, size_band_line, confidence_vs_accuracy_sentence)
 from report_content import SUBTYPE_CONTENT
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -215,7 +215,7 @@ def simple_report_sections(data):
     summary = [f"Predicted subtype: {facts['predicted_subtype']}; runner-up {facts['runner_up_subtype']}.",
                *[f"{m}: {r['result']} {receptor_probability_label(data[m.lower()], data.get(m.lower() + '_c'))}, "
                  f"reliability {r['reliability']}." for m, r in rp.items()],
-               conf_line]
+               RELIABILITY_EXPLAINER, conf_line]
     content = SUBTYPE_CONTENT.get(data["subtype"], {})
     sections = [("Report status", [REPORT_STATUS.replace("Report status: ", "")]),
                 (PROVISIONAL_LABEL, provisional_impression(data)),
@@ -227,11 +227,10 @@ def simple_report_sections(data):
     hr = high_risk_features(data)
     if hr:
         patient.append("High-risk features present: " + "; ".join(hr) + ".")
-    if needs_reliability_explainer(data):
-        patient.append(RELIABILITY_EXPLAINER)
     sections += [
-        ("Interpretation", [f"{lbl}: {txt}" for lbl, txt in parse_interpretation(template_interpretation(facts))]
-         + patient),
+        ("Interpretation", [f"{lbl}: {txt}" + (f" {confidence_vs_accuracy_sentence()}" if lbl == "How sure the model is"
+                                                else "")
+                            for lbl, txt in parse_interpretation(template_interpretation(facts))] + patient),
     ]
     dis = discordance(data)
     if dis:

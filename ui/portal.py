@@ -4,7 +4,7 @@ import numpy as np
 import hashlib
 from config import (
     AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
-    TILE_REFUSE_BELOW, get_setting
+    TILE_REFUSE_BELOW, get_setting, local_time
 )
 from db import (
     _csv_safe, admin_cases_df, admin_users_df, get_cached_summary, get_history, get_report_pdf, is_admin,
@@ -19,7 +19,7 @@ from inference import compute_input_contributions, extract_features, run_inferen
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
-from ai_report import parse_ai_summary, service_note_needed
+from ai_report import parse_ai_summary, service_note_needed, service_note_text
 from ui.components import (
     AGE_RANGE, case_flags, case_image_uri, create_simple_pdf_report, encode_case_images, gallery_uris, get_base64,
     html_image, NODES_RANGE, render_flow, render_logo,
@@ -39,7 +39,7 @@ def render_admin_page(user):
                 '<div class="page-sub">Export cases and user accounts. Exports are generated on '
                 'request and are not logged.</div></div>', unsafe_allow_html=True)
     cases, users = admin_cases_df(), admin_users_df()
-    stamp = time.strftime("%Y%m%d_%H%M")
+    stamp = local_time("%Y%m%d_%H%M")
 
     if len(cases) and "created_at" in cases:
         dates = cases["created_at"].dropna()
@@ -193,7 +193,8 @@ def main_portal():
                     unsafe_allow_html=True)
         # ADMIN_USERS see every user's cases; everyone else (incl. old "specialist" rows) only their own
         history_admin = is_admin(user)
-        rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
+        with timed("DB Case History query"):
+            rows = get_history("all" if history_admin else "own", user.get("staff_id",""))
 
         if rows:
             df        = pd.DataFrame(rows)
@@ -567,6 +568,7 @@ def main_portal():
                                 disp, scale, patches, res["attn"], top, cams, masks)
                         elapsed          = time.perf_counter() - t0
 
+                        _t_db = time.perf_counter()
                         pid = save_patient(
                             st.session_state["patient_id_saved"],
                             st.session_state["age_saved"],
@@ -579,11 +581,12 @@ def main_portal():
                             st.session_state["fhx_saved"],
                             user.get("staff_id","")
                         )
-                        case_id = f'{st.session_state["patient_id_saved"]}-{time.strftime("%Y%m%d-%H%M%S")}'
+                        case_id = f'{st.session_state["patient_id_saved"]}-{local_time("%Y%m%d-%H%M%S")}'
                         save_prediction(pid, case_id, res["er"], res["pr"], res["her2"],
                                         res["subtype"], res["conf"], f"{density}%",
                                         er_prob=res["er_c"], pr_prob=res["pr_c"],
                                         her2_prob=res["her2_c"], model_backbone=BACKBONE_NAME)
+                        perf_record("DB save patient + prediction", time.perf_counter() - _t_db)
 
                         st.session_state["data"] = {
                             "img": disp, "heatmap": heatmap, "attn_map": attn_map,
@@ -831,7 +834,7 @@ def main_portal():
             is_template = data.get("summary_source") == TEMPLATE_SOURCE
 
             def run_summary():
-                with st.spinner("Writing the report sections via AI (up to about 45 seconds)..."):
+                with st.spinner("Writing the report sections via AI (up to about 45 seconds)..."),                         timed("AI report (Gemini calls + checks)"):
                     summary, source, err = generate_ai_summary(
                         data["er"], data["pr"], data["her2"],
                         display_sub, data["conf"], data["density"],
@@ -880,6 +883,7 @@ def main_portal():
             if data["summary"] and detailed_key in pdf_cache:
                 detailed_pdf = pdf_cache[detailed_key]
             elif data["summary"]:
+                _t_pdf = time.perf_counter()
                 detailed_pdf = pdf_cache[detailed_key] = create_pdf_report(
                     data.get("case_id", data["file"]), data["er"], data["pr"], data["her2"], display_sub,
                     data["conf"], data["density"], doc_name, data["summary"],
@@ -901,9 +905,11 @@ def main_portal():
                 )
                 # Keep a copy in the DB so it can be re-downloaded from Case History
                 # Hash the content, not the bytes (the PDF embeds a timestamp that changes every rerun)
+                perf_record("PDF detailed", time.perf_counter() - _t_pdf)
                 pdf_hash = hashlib.sha256(f'{doc_name}|{data["summary"]}'.encode()).hexdigest()
                 if data.get("patient_db_id") and data.get("saved_pdf_hash") != pdf_hash:
-                    save_report_pdf(data["patient_db_id"], detailed_pdf)
+                    with timed("DB save report PDF"):
+                        save_report_pdf(data["patient_db_id"], detailed_pdf)
                     data["saved_pdf_hash"] = pdf_hash
 
             # One Gemini call per click: a click only queues a request when none is pending or
@@ -930,7 +936,8 @@ def main_portal():
                     def _simple_pdf():
                         # Built on the first click (not when the page opens), then reused
                         if simple_key not in pdf_cache:
-                            pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
+                            with timed("PDF simple"):
+                                pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
                         return pdf_cache[simple_key]
                     st.download_button(
                         "Download PDF", data=_simple_pdf,
@@ -963,8 +970,10 @@ def main_portal():
 
             # ── Summary status ──
             if data["summary"]:
-                if is_template and data.get("service_note"):
-                    st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)} Click Regenerate '
+                _note = (service_note_text(parse_ai_summary(data["summary"], data.get("summary_source")), style)
+                         if data.get("service_note") else None)
+                if is_template and _note:
+                    st.markdown(f'<div class="notice notice-warn">{html.escape(_note)} Click Regenerate '
                                 'summary to try again.</div>', unsafe_allow_html=True)
                 elif is_template:
                     st.markdown('<div class="notice notice-warn">AI summary unavailable: Gemini failed or its '
@@ -978,8 +987,8 @@ def main_portal():
                                 f'{html.escape(data.get("summary_source", "Gemini API"))}'
                                 + (f'; {_kept} section(s) failed a check and use the fixed template' if _kept else '')
                                 + '</div>', unsafe_allow_html=True)
-                    if data.get("service_note"):
-                        st.markdown(f'<div class="notice notice-warn">{html.escape(AI_SERVICE_NOTE)}</div>',
+                    if _note:
+                        st.markdown(f'<div class="notice notice-warn">{html.escape(_note)}</div>',
                                     unsafe_allow_html=True)
 
             # ── Preview ──

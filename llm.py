@@ -10,7 +10,7 @@ from config import (
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
-from perf import record, timed_fn
+from perf import record
 
 # ── LLM Summary ───────────────────────────────────────────────────────────────
 def validation_note():
@@ -147,15 +147,15 @@ def _facts_text(d, indent=""):
 
 # ── Report content (shared by both PDFs, the on-screen preview and the AI prompt) ─────────────
 # Plain reliability label per receptor, from the deployed model's TEST-set AUC (about_numbers.json)
-RELIABILITY_HIGHER_AUC   = 0.80   # AUC at or above this -> "higher"
-RELIABILITY_MODERATE_AUC = 0.75   # AUC at or above this -> "moderate"; below -> "low"
-RELIABILITY_RULE = (f"Reliability: higher = test AUC {RELIABILITY_HIGHER_AUC:.2f} or more; moderate = "
-                    f"{RELIABILITY_MODERATE_AUC:.2f} to {RELIABILITY_HIGHER_AUC:.2f}; low = below "
+RELIABILITY_HIGHER_AUC   = 0.80   # AUC at or above this -> "High"
+RELIABILITY_MODERATE_AUC = 0.75   # AUC at or above this -> "Moderate"; below -> "Low"
+RELIABILITY_RULE = (f"Reliability: High = test AUC {RELIABILITY_HIGHER_AUC:.2f} or more; Moderate = "
+                    f"{RELIABILITY_MODERATE_AUC:.2f} to {RELIABILITY_HIGHER_AUC:.2f}; Low = below "
                     f"{RELIABILITY_MODERATE_AUC:.2f}, or a probability within {MARKER_INDETERMINATE_BAND} "
                     "points of 50%.")
 OVERALL_CONFIDENCE_RULE = (f"Overall confidence: very low if the top subtype is below {SUBTYPE_TIE_MAX_PROB}% or "
                            f"within {SUBTYPE_TIE_MIN_GAP} points of the runner-up; otherwise low below 60%, "
-                           "moderate below 80%, higher from 80%.")
+                           "moderate below 80%, high from 80%.")
 PROBABILITY_NOTE = ("Probabilities are raw, uncalibrated model outputs for the predicted class, not the chance "
                     "that the prediction is correct.")
 # Receptor table legend (report-fixes): says which class the percentage belongs to
@@ -175,13 +175,13 @@ def receptor_probability_label(status, prob):
     return f"{p:.1f}% ({str(status).lower()})"
 
 def marker_reliability(task, prob):
-    """'higher' / 'moderate' / 'low' for ER, PR or HER2: the test AUC of the deployed model
-    (results/about_numbers.json), downgraded to 'low' when this case's probability is near 50%."""
+    """'High' / 'Moderate' / 'Low' for ER, PR or HER2: the test AUC of the deployed model
+    (results/about_numbers.json), downgraded to 'Low' when this case's probability is near 50%."""
     m = active_metrics()
     if not m or (prob is not None and abs(prob - 50) <= MARKER_INDETERMINATE_BAND):
-        return "low"
+        return "Low"
     auc = m[task]["auc"]
-    return "higher" if auc >= RELIABILITY_HIGHER_AUC else "moderate" if auc >= RELIABILITY_MODERATE_AUC else "low"
+    return "High" if auc >= RELIABILITY_HIGHER_AUC else "Moderate" if auc >= RELIABILITY_MODERATE_AUC else "Low"
 
 def _ranked_subtypes(subtype, conf, subtype_probs):
     probs = subtype_probs or {subtype: conf}
@@ -194,7 +194,7 @@ def overall_confidence(subtype, conf, subtype_probs):
     if subtype_tie_flag(subtype_probs):
         level = "very low (indeterminate)"
     else:
-        level = "low" if top_p < 60 else "moderate" if top_p < 80 else "higher"
+        level = "low" if top_p < 60 else "moderate" if top_p < 80 else "high"
     line = f"Overall confidence: {level}. {top_n} {top_p:.1f}%"
     line += (f", {top_p - run[1]:.1f} percentage points ahead of {run[0]} ({run[1]:.1f}%)." if run else ".")
     return level, line
@@ -308,8 +308,37 @@ def report_facts(d):
 
 # ── Patient-specific report rules (computed by the software, never by Gemini) ─────────────────
 SIZE_BANDS = ((20, "<=20 mm"), (50, ">20-50 mm"))      # by size alone; above 50 -> ">50 mm"
-RELIABILITY_EXPLAINER = ("Reliability reflects how well the model performed on the test set for this receptor "
-                         "(AUC), not this patient's probability.")
+# tonight-ready: one normal-size sentence under the receptor table (both reports and the screen preview)
+RELIABILITY_EXPLAINER = ("Reliability reflects how well the model performed for that marker on the test set; it is not "
+                         "the probability shown.")
+
+def confidence_vs_accuracy_sentence():
+    """One sentence for "How sure the model is": confidence is the gap to the runner-up, not the model's accuracy."""
+    m = active_metrics() or {}
+    acc = (m.get("Subtype") or {}).get("acc")
+    return ("Overall confidence reflects the gap between the top subtype and the runner-up; it is not the model's "
+            "accuracy" + (f" (subtype accuracy on the test set is {100 * acc:.1f}%)." if acc is not None else "."))
+
+CAUSATION_SENTENCE = "These values show what the prediction relied on, not causation."
+
+def larger_or_node_positive(d):
+    """True when the tumour is over 20 mm or the lymph nodes are positive (as entered): only then are pre-operative,
+    immune checkpoint inhibitor, BRCA-linked and other higher-risk options shown. The report has no stage."""
+    try:
+        big = d.get("tumour_size") not in (None, "") and float(d["tumour_size"]) > 20
+    except (TypeError, ValueError):
+        big = False
+    return big or node_positive(d.get("lymph_nodes"))
+
+def larger_or_node_positive_lead(d):
+    """'With a tumour over 20 mm' / 'With positive lymph nodes' / both (as entered), for the conditional bullets."""
+    try:
+        big = d.get("tumour_size") not in (None, "") and float(d["tumour_size"]) > 20
+    except (TypeError, ValueError):
+        big = False
+    pos = node_positive(d.get("lymph_nodes"))
+    return ("With a tumour over 20 mm and positive lymph nodes (as entered)" if big and pos else
+            "With a tumour over 20 mm (as entered)" if big else "With positive lymph nodes (as entered)")
 DISCORDANCE_NOT_RELIED_ON = "The AI result should not be relied on for this case."
 PROVISIONAL_LABEL = "Provisional AI-assisted impression"
 
@@ -392,7 +421,7 @@ def needs_reliability_explainer(d):
     """A receptor shows a high probability (80% or more) but its reliability label is 'low'."""
     for k in ("er", "pr", "her2"):
         p = d.get(f"{k}_c")
-        if p is not None and float(p) >= 80 and marker_reliability(k.upper(), p) == "low":
+        if p is not None and float(p) >= 80 and marker_reliability(k.upper(), p) == "Low":
             return True
     return False
 
@@ -461,7 +490,7 @@ def top1_attention_share(gallery):
     except (KeyError, TypeError, ValueError):
         return None
 
-_REL_RANK = {"low": 0, "moderate": 1, "higher": 2}
+_REL_RANK = {"Low": 0, "Moderate": 1, "High": 2}
 
 def weakest_receptor(d):
     """(marker, reliability, test AUC or None): the receptor with the lowest reliability; ties broken first by
@@ -551,10 +580,11 @@ def template_interpretation(f):
     """The same five labelled lines as the AI interpretation, built from the facts with fixed wording."""
     sub = f["predicted_subtype"].rsplit(" (", 1)[0]
     rp  = f["receptor_predictions"]
-    rec = ", ".join(f"{m} {r['result']} ({r['probability']})" for m, r in rp.items())
+    # tonight-ready: receptor percentages are shown in sections 2-3 (impression, summary table) only
+    rec = ", ".join(f"{m} {r['result']}" for m, r in rp.items())
     l1 = (f"The model predicted {f['predicted_subtype']}"
           + (f", with {f['runner_up_subtype']} as the runner-up." if f["runner_up_subtype"] != "not available" else ".")
-          + f" Receptor predictions: {rec}.")
+          + f" Receptor predictions: {rec} (probabilities in the summary table).")
     l2 = (f"Overall confidence is {f['overall_confidence']}"
           + (f": the top two subtypes are {f['margin_percentage_points']} percentage points apart."
              if f["margin_percentage_points"] != "not available" else ".")
@@ -572,7 +602,7 @@ def template_interpretation(f):
                           ("inputs_not_provided", "Not provided")):
             if f[key]:
                 parts.append(f"{lead}: {'; '.join(f[key])}.")
-        l4 = " ".join(parts) + " These values show what the prediction relied on, not causation."
+        l4 = " ".join(parts) + " " + CAUSATION_SENTENCE
     l5 = f["receptors_versus_subtype"]
     implied = f["subtype_implied_by_predicted_receptors"]
     if implied == LUMINAL_UNDETERMINED:
@@ -747,7 +777,6 @@ def _with_fixed_patch_line(text):
     return "\n".join(f"{lbl}: {NO_IMAGES_PATCH_TEXT + ' ' + MDT_SENTENCE if lbl == AI_EXTRA_LABELS[1] else body}"
                      for lbl, body in items)
 
-@timed_fn("AI report (Gemini calls + checks)")
 def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
                         er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
                         menopausal=None, lymph_nodes=None, family_history=False,

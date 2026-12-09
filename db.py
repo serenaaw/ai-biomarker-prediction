@@ -2,8 +2,8 @@ import streamlit as st
 import os, re, time, logging, hmac, threading
 import sqlite3
 import hashlib
-from config import DB_PATH, get_setting, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
-from perf import record, timed_fn
+from config import DB_PATH, get_setting, local_time, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
+from perf import record
 
 # ── Database ───────────────────────────────────────────────────────────────────
 # Backend: the local SQLite file (DB_PATH) by default. If the DATABASE_URL setting (environment, .env or st.secrets) is
@@ -260,7 +260,6 @@ def _flag_legacy_hashes(conn):
         conn.executemany("UPDATE users SET must_change_password=1 WHERE id=?", [(i,) for i in legacy])
     conn.commit()
 
-@timed_fn("DB init (tables)")
 def init_db():
     conn = get_db()
     if is_postgres(conn):                 # tables created automatically on first connection
@@ -376,7 +375,9 @@ def init_db():
 def init_db_once(db_path):
     """Runs init_db() once per server process for this database file, not on every rerun.
     A failure is not cached, so the next rerun tries again."""
+    t0 = time.perf_counter()
     init_db()
+    record("DB init (tables)", time.perf_counter() - t0)
     return True
 
 def reviewing_clinician(user):
@@ -484,7 +485,7 @@ def create_account(full_name, username, password, confirm, role_label):
                 "INSERT INTO users (staff_id, name, password, role, full_name, report_role, created_at) "
                 "VALUES (?,?,?,?,?,?,?)",
                 (username, full_name, hash_password(password), "doctor",
-                 full_name, SIGNUP_ROLES[role_label], time.strftime("%Y-%m-%d %H:%M")))
+                 full_name, SIGNUP_ROLES[role_label], local_time()))
             conn.commit()
         finally:
             conn.close()
@@ -526,7 +527,6 @@ def next_patient_id():
         n += 1
     return f"A{n:03d}"
 
-@timed_fn("DB save patient")
 def save_patient(patient_id, age, tumour_size, hist_grade, ki67,
                  menopausal, lymph_nodes, laterality, family_history, uploaded_by):
     conn = get_db()
@@ -539,14 +539,13 @@ def save_patient(patient_id, age, tumour_size, hist_grade, ki67,
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (patient_id, age, tumour_size, hist_grade, ki67,
              menopausal, lymph_nodes, laterality, int(family_history),
-             uploaded_by, time.strftime("%Y-%m-%d %H:%M"))
+             uploaded_by, local_time())
         )
         conn.commit()
     finally:
         conn.close()
     return pid
 
-@timed_fn("DB save prediction")
 def save_prediction(patient_db_id, case_id, er, pr, her2, subtype, conf, density,
                     er_prob=None, pr_prob=None, her2_prob=None, model_backbone=None):
     conn = get_db()
@@ -558,7 +557,7 @@ def save_prediction(patient_db_id, case_id, er, pr, her2, subtype, conf, density
                 er_prob,pr_prob,her2_prob,model_backbone)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (patient_db_id, case_id, er, pr, her2, subtype, conf, density,
-             time.strftime("%Y-%m-%d %H:%M"), er_prob, pr_prob, her2_prob, model_backbone)
+             local_time(), er_prob, pr_prob, her2_prob, model_backbone)
         )
         conn.commit()
     finally:
@@ -592,7 +591,6 @@ def get_cached_summary(patient_db_id, case_id):
         conn.close()
     return (row["summary"], row["summary_source"]) if row else None
 
-@timed_fn("DB save report PDF")
 def save_report_pdf(patient_db_id, pdf_bytes):
     conn = get_db()
     try:
@@ -613,7 +611,6 @@ def get_report_pdf(prediction_id):
         conn.close()
     return bytes(row["report_pdf"]) if row and row["report_pdf"] else None
 
-@timed_fn("DB Case History query")
 def get_history(scope, staff_id):
     """Case History rows. scope "all" (ADMIN_USERS only; the caller checks is_admin) -> every user's cases; anything
     else -> only staff_id's own cases. The old "specialist" role no longer widens the scope (treated as a doctor)."""
