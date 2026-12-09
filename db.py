@@ -5,13 +5,208 @@ import hashlib
 from config import DB_PATH, get_setting, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
 
 # ── Database ───────────────────────────────────────────────────────────────────
+# Backend: the local SQLite file (DB_PATH) by default. If the DATABASE_URL setting (environment, .env or st.secrets) is
+# set, a hosted PostgreSQL is used instead (e.g. Neon), so accounts, cases and PDFs survive Streamlit Cloud restarts.
+# Every helper below opens a short-lived connection and closes it, so Streamlit reruns never hold or leak connections.
+# The connection string is never printed or logged.
+_FORCED = {"backend": None, "url": None}          # set by use_sqlite() / use_postgres() (tools and tests only)
+PG_CONNECT_WAITS = (0.5, 1.5, 3.0)                 # retries while a sleeping free-tier database wakes up
+PG_CONNECT_TIMEOUT_S = 10
+
+def use_sqlite(path=None):
+    """Tools/tests: always use the SQLite file `path` (or DB_PATH), whatever DATABASE_URL says."""
+    global DB_PATH
+    if path:
+        DB_PATH = path
+    _FORCED.update(backend="sqlite", url=None)
+
+def use_postgres(url):
+    """Tools/tests: use this PostgreSQL connection string (never printed)."""
+    _FORCED.update(backend="postgres", url=url)
+
+def database_url():
+    """The PostgreSQL connection string in use, or None for SQLite."""
+    if _FORCED["backend"] == "sqlite":
+        return None
+    if _FORCED["backend"] == "postgres":
+        return _FORCED["url"]
+    return (get_setting("DATABASE_URL", "") or "").strip() or None
+
+def backend():
+    return "postgres" if database_url() else "sqlite"
+
+class _Row(tuple):
+    """A result row readable by position (r[0]) and by column name (r["staff_id"]), like sqlite3.Row."""
+    def __new__(cls, values, names):
+        r = super().__new__(cls, values); r._names = names; return r
+    def keys(self):
+        return list(self._names)
+    def __getitem__(self, k):
+        return super().__getitem__(self._names.index(k) if isinstance(k, str) else k)
+
+class _PGCursor:
+    def __init__(self, cur):
+        self._cur = cur
+    def _wrap(self, r):
+        return None if r is None else _Row(r, [d.name for d in self._cur.description])
+    def fetchone(self):
+        return self._wrap(self._cur.fetchone())
+    def fetchall(self):
+        return [self._wrap(r) for r in self._cur.fetchall()]
+    def __iter__(self):
+        return iter(self.fetchall())
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+def _pg_sql(sql):
+    """SQLite-style '?' placeholders -> psycopg '%s' (a literal % is doubled first). No query here has '?' in a literal."""
+    return sql.replace("%", "%%").replace("?", "%s")
+
+class _PGConn:
+    """psycopg connection with the small part of the sqlite3 API this app uses."""
+    def __init__(self, conn):
+        self._conn = conn
+    def execute(self, sql, params=()):
+        cur = self._conn.cursor()
+        cur.execute(_pg_sql(sql), tuple(params))
+        return _PGCursor(cur)
+    def executemany(self, sql, seq):
+        cur = self._conn.cursor()
+        cur.executemany(_pg_sql(sql), [tuple(p) for p in seq])
+        return _PGCursor(cur)
+    def commit(self):
+        self._conn.commit()
+    def rollback(self):
+        self._conn.rollback()
+    def close(self):
+        self._conn.close()
+
+def _pg_connect(url):
+    import psycopg
+    last = None
+    for wait in (*PG_CONNECT_WAITS, None):
+        try:
+            return _PGConn(psycopg.connect(url, connect_timeout=PG_CONNECT_TIMEOUT_S))
+        except psycopg.OperationalError as e:   # dropped / sleeping database: retry briefly
+            last = e
+            logging.getLogger("ummc.db").warning("Database connection failed (%s); %s", type(e).__name__,
+                                                  f"retrying in {wait}s" if wait else "giving up")
+            if wait is None:
+                break
+            time.sleep(wait)
+    # The driver's message may name the host or user: raise a clean error instead (type only, no connection details)
+    raise DatabaseUnavailable(f"Could not connect to the database ({type(last).__name__}) after "
+                              f"{len(PG_CONNECT_WAITS) + 1} attempts.") from None
+
+class DatabaseUnavailable(RuntimeError):
+    """The hosted database could not be reached (message carries no connection details)."""
+
 def get_db():
+    url = database_url()
+    if url:
+        return _pg_connect(url)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+def is_postgres(conn):
+    return isinstance(conn, _PGConn)
+
+def table_columns(conn, table):
+    """Column names of a table on either backend (PRAGMA table_info on SQLite)."""
+    if is_postgres(conn):
+        return {r[0] for r in conn.execute("SELECT column_name FROM information_schema.columns "
+                                           "WHERE table_schema = current_schema() AND table_name = ?", (table,))}
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+def insert_returning_id(conn, sql, params):
+    """Run an INSERT and return the new row id (RETURNING id on PostgreSQL, lastrowid on SQLite)."""
+    if is_postgres(conn):
+        return conn.execute(sql + " RETURNING id", params).fetchone()[0]
+    return conn.execute(sql, params).lastrowid
+
+def db_binary(data, conn=None):
+    """Value for a binary column (PDF): sqlite3.Binary on SQLite, plain bytes (BYTEA) on PostgreSQL."""
+    return bytes(data) if (conn is not None and is_postgres(conn)) else sqlite3.Binary(data)
+
+def integrity_errors():
+    """Exception classes for a unique-constraint violation on either backend."""
+    errs = [sqlite3.IntegrityError]
+    try:
+        import psycopg
+        errs.append(psycopg.IntegrityError)
+    except ImportError:
+        pass
+    return tuple(errs)
+
+# PostgreSQL schema: the final SQLite schema (after all its upgrades) in one go. REAL -> DOUBLE PRECISION (no float4
+# rounding), report_pdf -> BYTEA, ids -> BIGSERIAL; usernames unique case-insensitively.
+PG_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS users (
+        id                   BIGSERIAL PRIMARY KEY,
+        staff_id             TEXT UNIQUE NOT NULL,
+        name                 TEXT NOT NULL,
+        password             TEXT NOT NULL,
+        role                 TEXT DEFAULT 'doctor',
+        report_role          TEXT DEFAULT 'other' CHECK (report_role IN ('clinician', 'other')),
+        full_name            TEXT,
+        created_at           TEXT,
+        must_change_password INTEGER DEFAULT 0)""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS users_staff_id_lower ON users (LOWER(staff_id))",
+    """CREATE TABLE IF NOT EXISTS patients (
+        id             BIGSERIAL PRIMARY KEY,
+        patient_id     TEXT,
+        age            DOUBLE PRECISION,
+        tumour_size    DOUBLE PRECISION,
+        hist_grade     INTEGER,
+        ki67           DOUBLE PRECISION,
+        uploaded_by    TEXT,
+        created_at     TEXT,
+        menopausal     TEXT,
+        lymph_nodes    TEXT,
+        laterality     TEXT,
+        family_history INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS predictions (
+        id                     BIGSERIAL PRIMARY KEY,
+        patient_db_id          BIGINT REFERENCES patients(id),
+        case_id                TEXT,
+        er_status              TEXT,
+        pr_status              TEXT,
+        her2_status            TEXT,
+        molecular_subtype      TEXT,
+        confidence             DOUBLE PRECISION,
+        tissue_density         TEXT,
+        summary                TEXT,
+        created_at             TEXT,
+        report_pdf             BYTEA,
+        summary_source         TEXT,
+        summary_prompt_version INTEGER,
+        er_prob                DOUBLE PRECISION,
+        pr_prob                DOUBLE PRECISION,
+        her2_prob              DOUBLE PRECISION,
+        model_backbone         TEXT)""",
+]
+
+def _flag_legacy_hashes(conn):
+    """Accounts still on the old unsalted SHA-256 hash must choose a new password at their next login."""
+    legacy = [r[0] for r in conn.execute("SELECT id, password, must_change_password FROM users")
+              if re.fullmatch(r"[0-9a-f]{64}", r[1] or "") and not r[2]]
+    if legacy:
+        conn.executemany("UPDATE users SET must_change_password=1 WHERE id=?", [(i,) for i in legacy])
+    conn.commit()
+
 def init_db():
     conn = get_db()
+    if is_postgres(conn):                 # tables created automatically on first connection
+        try:
+            for stmt in PG_SCHEMA:
+                conn.execute(stmt)
+            conn.commit()
+            _flag_legacy_hashes(conn)
+        finally:
+            conn.close()
+        return
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS users (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -228,7 +423,7 @@ def create_account(full_name, username, password, confirm, role_label):
             conn.commit()
         finally:
             conn.close()
-    except sqlite3.IntegrityError:
+    except integrity_errors():
         return False, "That username is already taken. Please choose another."
     except Exception:
         logging.getLogger("ummc.accounts").exception("Account creation failed for %r", username)
@@ -269,70 +464,85 @@ def next_patient_id():
 def save_patient(patient_id, age, tumour_size, hist_grade, ki67,
                  menopausal, lymph_nodes, laterality, family_history, uploaded_by):
     conn = get_db()
-    cur  = conn.execute(
-        """INSERT INTO patients
-           (patient_id,age,tumour_size,hist_grade,ki67,
-            menopausal,lymph_nodes,laterality,family_history,
-            uploaded_by,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        (patient_id, age, tumour_size, hist_grade, ki67,
-         menopausal, lymph_nodes, laterality, int(family_history),
-         uploaded_by, time.strftime("%Y-%m-%d %H:%M"))
-    )
-    pid = cur.lastrowid
-    conn.commit(); conn.close()
+    try:
+        pid = insert_returning_id(conn,
+            """INSERT INTO patients
+               (patient_id,age,tumour_size,hist_grade,ki67,
+                menopausal,lymph_nodes,laterality,family_history,
+                uploaded_by,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (patient_id, age, tumour_size, hist_grade, ki67,
+             menopausal, lymph_nodes, laterality, int(family_history),
+             uploaded_by, time.strftime("%Y-%m-%d %H:%M"))
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return pid
 
 def save_prediction(patient_db_id, case_id, er, pr, her2, subtype, conf, density,
                     er_prob=None, pr_prob=None, her2_prob=None, model_backbone=None):
     conn = get_db()
-    conn.execute(
-        """INSERT INTO predictions
-           (patient_db_id,case_id,er_status,pr_status,her2_status,
-            molecular_subtype,confidence,tissue_density,created_at,
-            er_prob,pr_prob,her2_prob,model_backbone)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (patient_db_id, case_id, er, pr, her2, subtype, conf, density,
-         time.strftime("%Y-%m-%d %H:%M"), er_prob, pr_prob, her2_prob, model_backbone)
-    )
-    conn.commit(); conn.close()
+    try:
+        conn.execute(
+            """INSERT INTO predictions
+               (patient_db_id,case_id,er_status,pr_status,her2_status,
+                molecular_subtype,confidence,tissue_density,created_at,
+                er_prob,pr_prob,her2_prob,model_backbone)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (patient_db_id, case_id, er, pr, her2, subtype, conf, density,
+             time.strftime("%Y-%m-%d %H:%M"), er_prob, pr_prob, her2_prob, model_backbone)
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 def update_summary(patient_db_id, case_id, summary, source):
     conn = get_db()
-    conn.execute(
-        "UPDATE predictions SET summary=?, summary_source=?, summary_prompt_version=? "
-        "WHERE patient_db_id=? AND case_id=?",
-        (summary, source, SUMMARY_PROMPT_VERSION, patient_db_id, case_id)
-    )
-    conn.commit(); conn.close()
+    try:
+        conn.execute(
+            "UPDATE predictions SET summary=?, summary_source=?, summary_prompt_version=? "
+            "WHERE patient_db_id=? AND case_id=?",
+            (summary, source, SUMMARY_PROMPT_VERSION, patient_db_id, case_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 def get_cached_summary(patient_db_id, case_id):
     """Previously generated AI summary for this case, so reopening doesn't call the API again.
     Template fallbacks and summaries written by an older prompt version are not returned."""
     conn = get_db()
-    row  = conn.execute(
-        "SELECT summary, summary_source FROM predictions "
-        "WHERE patient_db_id=? AND case_id=? AND summary IS NOT NULL "
-        "AND summary_source IS NOT NULL AND summary_source != ? "
-        "AND summary_prompt_version = ?",
-        (patient_db_id, case_id, TEMPLATE_SOURCE, SUMMARY_PROMPT_VERSION)
-    ).fetchone()
-    conn.close()
+    try:
+        row  = conn.execute(
+            "SELECT summary, summary_source FROM predictions "
+            "WHERE patient_db_id=? AND case_id=? AND summary IS NOT NULL "
+            "AND summary_source IS NOT NULL AND summary_source != ? "
+            "AND summary_prompt_version = ?",
+            (patient_db_id, case_id, TEMPLATE_SOURCE, SUMMARY_PROMPT_VERSION)
+        ).fetchone()
+    finally:
+        conn.close()
     return (row["summary"], row["summary_source"]) if row else None
 
 def save_report_pdf(patient_db_id, pdf_bytes):
     conn = get_db()
-    conn.execute(
-        "UPDATE predictions SET report_pdf=? WHERE patient_db_id=?",
-        (sqlite3.Binary(pdf_bytes), patient_db_id)
-    )
-    conn.commit(); conn.close()
+    try:
+        conn.execute(
+            "UPDATE predictions SET report_pdf=? WHERE patient_db_id=?",
+            (db_binary(pdf_bytes, conn), patient_db_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 def get_report_pdf(prediction_id):
     conn = get_db()
-    row  = conn.execute("SELECT report_pdf FROM predictions WHERE id=?",
-                        (prediction_id,)).fetchone()
-    conn.close()
+    try:
+        row  = conn.execute("SELECT report_pdf FROM predictions WHERE id=?",
+                            (prediction_id,)).fetchone()
+    finally:
+        conn.close()
     return bytes(row["report_pdf"]) if row and row["report_pdf"] else None
 
 def get_history(scope, staff_id):
@@ -347,7 +557,7 @@ def get_history(scope, staff_id):
                    pr.case_id, pr.er_status, pr.pr_status, pr.her2_status,
                    pr.molecular_subtype, pr.confidence, pr.tissue_density,
                    pr.er_prob, pr.pr_prob, pr.her2_prob, pr.model_backbone,
-                   pr.id AS prediction_id, (pr.report_pdf IS NOT NULL) AS has_report
+                   pr.id AS prediction_id, CASE WHEN pr.report_pdf IS NOT NULL THEN 1 ELSE 0 END AS has_report
             FROM patients p JOIN predictions pr ON p.id = pr.patient_db_id
             ORDER BY pr.created_at DESC
         """).fetchall()
@@ -359,13 +569,13 @@ def get_history(scope, staff_id):
                    pr.case_id, pr.er_status, pr.pr_status, pr.her2_status,
                    pr.molecular_subtype, pr.confidence, pr.tissue_density,
                    pr.er_prob, pr.pr_prob, pr.her2_prob, pr.model_backbone,
-                   pr.id AS prediction_id, (pr.report_pdf IS NOT NULL) AS has_report
+                   pr.id AS prediction_id, CASE WHEN pr.report_pdf IS NOT NULL THEN 1 ELSE 0 END AS has_report
             FROM patients p JOIN predictions pr ON p.id = pr.patient_db_id
             WHERE p.uploaded_by = ?
             ORDER BY pr.created_at DESC
         """, (staff_id,)).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [dict(zip(r.keys(), r)) if isinstance(r, _Row) else dict(r) for r in rows]
 
 # ── Admin exports ──────────────────────────────────────────────────────────────
 # (export column, table alias, DB column). Only columns that exist in this DB are exported.
@@ -406,12 +616,14 @@ def admin_cases_df():
     import pandas as pd
     conn = get_db()
     try:
-        have = {"p":  {r["name"] for r in conn.execute("PRAGMA table_info(patients)")},
-                "pr": {r["name"] for r in conn.execute("PRAGMA table_info(predictions)")}}
+        have = {"p": table_columns(conn, "patients"), "pr": table_columns(conn, "predictions")}
         cols = [(out, t, c) for out, t, c in ADMIN_CASE_COLUMNS if c in have[t]]
         sql = ("SELECT " + ", ".join(f"{t}.{c} AS {out}" for out, t, c in cols) +
                " FROM predictions pr LEFT JOIN patients p ON p.id = pr.patient_db_id"
                " ORDER BY pr.created_at")
+        if is_postgres(conn):
+            return pd.DataFrame.from_records([tuple(r) for r in conn.execute(sql).fetchall()],
+                                             columns=[out for out, _, _ in cols], coerce_float=True)
         return pd.read_sql_query(sql, conn)
     finally:
         conn.close()
@@ -421,7 +633,7 @@ def admin_users_df():
     import pandas as pd
     conn = get_db()
     try:
-        have = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        have = table_columns(conn, "users")
         rows = conn.execute(
             "SELECT staff_id, COALESCE(full_name, name) AS full_name, role, "
             + ("report_role, " if "report_role" in have else "'other' AS report_role, ")
