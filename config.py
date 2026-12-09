@@ -177,7 +177,11 @@ GEMINI_5XX_ATTEMPTS   = 2
 GEMINI_5XX_WAIT_S     = 2
 GEMINI_DAILY_QUOTA_DELAY_S = 60
 GEMINI_TIME_BUDGET_S  = 45
-GEMINI_MIN_CALL_S     = 3             # no new call is started with less time than this left in the budget
+GEMINI_MIN_CALL_S     = 10            # no new call is started with less time than this left in the budget (the API
+                                      # refuses a request with a shorter deadline: 400 seen with ~5 s left)
+# Thinking effort for the gemini-3 models ("low" keeps one report call well inside the time budget; measured
+# ~40 s with the default effort). Other models keep their own default. Set GEMINI_THINKING_LEVEL to change it.
+GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
 AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."
 # Narrative wording (overnight task 5): an input may be called "strong" only if its contribution is at least this
 # many percentage points of the predicted-subtype probability

@@ -4,12 +4,13 @@ from PIL import Image
 from config import (
     active_metrics, ACTIVE_PERFORMANCE, ATTN_SHARE_TOP_K, get_setting, BACKBONE_NAME, CLINICAL_DISPLAY, FALLBACK_LLM_MODELS,
     AI_FORBIDDEN_DRUGS, GEMINI_5XX, GEMINI_5XX_ATTEMPTS, GEMINI_5XX_WAIT_S, GEMINI_DAILY_QUOTA_DELAY_S,
-    GEMINI_MIN_CALL_S, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_TIME_BUDGET_S, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
+    GEMINI_MIN_CALL_S, GEMINI_RETRY_WAITS, GEMINI_RETRYABLE, GEMINI_THINKING_LEVEL, GEMINI_TIME_BUDGET_S, GEMINI_TIMEOUT_MS, LLM_MODEL, log, LOW_COVERAGE_PCT, LUMINAL_UNDETERMINED,
     MARKER_INDETERMINATE_BAND, N_CLIN_WORD, PATCH_BLUR_BELOW, PATCH_DARK_BELOW, PATCH_LOW_TISSUE_BELOW,
     PATCH_QUALITY_FLAG, TILE_SAT_THRESHOLD,
     SUBTYPE_TIE_MAX_PROB, SUBTYPE_TIE_MIN_GAP, TEMPLATE_SOURCE
 )
 from preprocessing import receptor_surrogate_subtype
+from perf import record, timed_fn
 
 # ── LLM Summary ───────────────────────────────────────────────────────────────
 def validation_note():
@@ -746,6 +747,7 @@ def _with_fixed_patch_line(text):
     return "\n".join(f"{lbl}: {NO_IMAGES_PATCH_TEXT + ' ' + MDT_SENTENCE if lbl == AI_EXTRA_LABELS[1] else body}"
                      for lbl, body in items)
 
+@timed_fn("AI report (Gemini calls + checks)")
 def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
                         er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
                         menopausal=None, lymph_nodes=None, family_history=False,
@@ -825,14 +827,15 @@ def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
             client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(
                 timeout=timeout_ms, retry_options=genai.types.HttpRetryOptions(attempts=1),
             ))
+            cfg = ({"max_output_tokens": 8192} if response_schema is None else
+                   {"max_output_tokens": 8192, "response_mime_type": "application/json",
+                    "response_schema": response_schema})
+            if GEMINI_THINKING_LEVEL and model.startswith("gemini-3"):
+                cfg["thinking_config"] = {"thinking_level": GEMINI_THINKING_LEVEL}
+            t_call = time.perf_counter()
             try:
                 # Generous output limit: "thinking" tokens count towards it
-                resp = client.models.generate_content(
-                    model=model, contents=contents,
-                    config=({"max_output_tokens": 8192} if response_schema is None else
-                            {"max_output_tokens": 8192, "response_mime_type": "application/json",
-                             "response_schema": response_schema}),
-                )
+                resp = client.models.generate_content(model=model, contents=contents, config=cfg)
                 text = (resp.text or "").strip()
                 if not text:
                     reason = resp.candidates[0].finish_reason if resp.candidates else "no candidates"
@@ -840,14 +843,15 @@ def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
                 # Token counts only (never the prompt or the reply); thinking tokens are reported separately
                 um = getattr(resp, "usage_metadata", None)
                 log.info("Gemini usage: model=%s input_tokens=%s output_tokens=%s thinking_tokens=%s "
-                         "total_tokens=%s images=%d", model, getattr(um, "prompt_token_count", None),
+                         "total_tokens=%s images=%d seconds=%.1f", model, getattr(um, "prompt_token_count", None),
                          getattr(um, "candidates_token_count", None), getattr(um, "thoughts_token_count", None),
-                         getattr(um, "total_token_count", None), len(images or []))
+                         getattr(um, "total_token_count", None), len(images or []), time.perf_counter() - t_call)
+                record("Gemini call", time.perf_counter() - t_call, model)
                 return text, model, None
             except Exception as e:
                 status = getattr(e, "code", None)
-                log.warning("Gemini call failed: model=%s attempt=%d exception=%s status=%s message=%s",
-                            model, attempt + 1, type(e).__name__, status, e)
+                log.warning("Gemini call failed: model=%s attempt=%d exception=%s status=%s seconds=%.1f message=%s",
+                            model, attempt + 1, type(e).__name__, status, time.perf_counter() - t_call, e)
                 last_err = f"{model}: {status or type(e).__name__}"
                 if is_daily_quota(status, str(e)):
                     log.warning("Gemini daily / free-tier quota reached for %s; trying the next model", model)

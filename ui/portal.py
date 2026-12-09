@@ -1,17 +1,18 @@
 import streamlit as st
-import json, time, logging, html
+import gc, json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
     AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
-    TILE_REFUSE_BELOW
+    TILE_REFUSE_BELOW, get_setting
 )
 from db import (
     _csv_safe, admin_cases_df, admin_users_df, get_cached_summary, get_history, get_report_pdf, is_admin,
     next_patient_id, patient_id_exists, patient_id_owners, reviewing_clinician, save_patient, save_prediction,
     save_report_pdf, update_summary
 )
-from model import clinical_stats_or_error, load_model, wait_for_warm_up
+from model import clinical_stats_or_error, load_model, preload_error, start_model_preload, wait_for_warm_up
+from perf import record as perf_record, timed
 from preprocessing import (extract_tissue_patches, load_slide, lymph_display, lymph_status, receptor_surrogate_subtype,
                            SlideError)
 from inference import compute_input_contributions, extract_features, run_inference
@@ -99,7 +100,11 @@ def main_portal():
     import plotly.express as px
     import plotly.graph_objects as go
     inject_theme_css("main")
-    model, model_err = load_model()
+    start_model_preload()            # once per server process (normally already started by the login page)
+    if st.session_state.get("page", "Home") == "Slide Diagnosis":
+        model, model_err = load_model()   # only the analysis page waits for the model (loaded once per process)
+    else:
+        model, model_err = None, preload_error()   # never waits; shows a load failure already found
     stats, stats_err = clinical_stats_or_error()
     user  = st.session_state.get("user", {})
 
@@ -137,11 +142,7 @@ def main_portal():
                       type="primary" if is_active else "secondary", on_click=_go_to_page, args=(pg_key,))
 
         st.markdown("---")
-        if model is not None:
-            st.markdown(f'<div class="status-pill status-ok"><span class="status-dot"></span>'
-                        f'<div>AI model loaded<div class="status-sub">{BACKBONE_NAME} &middot; '
-                        f'weights verified</div></div></div>', unsafe_allow_html=True)
-        else:
+        if model_err:                 # only a failure is shown (no status card when the model is fine)
             st.markdown(f'<div class="status-pill status-err"><span class="status-dot"></span>'
                         f'<div>Model not loaded<div class="status-sub">{html.escape(str(model_err))}'
                         f'</div></div></div>', unsafe_allow_html=True)
@@ -535,7 +536,7 @@ def main_portal():
             file_bytes = file.getvalue()
             run_key    = (hashlib.sha256(file_bytes).hexdigest(), json.dumps(clin, sort_keys=True))
             if st.session_state.get("run_key") != run_key:
-                with st.spinner("Running AI analysis — extracting patches, running inference, generating Grad-CAM..."):
+                with st.spinner("Analysing the slide. This can take about 1 to 4 minutes for a large slide. Please do not refresh or leave this page."):
                     try:
                         # A form opened at the same time by another user may have suggested the same
                         # ID; re-check before any work. The same user adding another slide is allowed.
@@ -547,18 +548,23 @@ def main_portal():
                                              "Go back to Patient Data and enter a unique ID.")
                         wait_for_warm_up()          # never overlaps the background warm-up pass
                         t0               = time.perf_counter()
-                        slide            = load_slide(file_bytes)
-                        patches          = extract_tissue_patches(slide)
+                        with timed("slide decode"):
+                            slide        = load_slide(file_bytes)
+                        with timed("tissue patches (crop)"):
+                            patches      = extract_tissue_patches(slide)
                         slide.pop("full").close()   # free the full-res image early
                         density          = slide["density"]
-                        feats            = extract_features(model, patches)
-                        res              = run_inference(model, feats, clin, stats)
-                        contributions    = compute_input_contributions(model, feats, res)   # None on error
-                        top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
-                                                               res["attn"], res["subtype_idx"], feats=feats)
-                        disp, scale      = slide["thumb"], slide["scale"]
-                        attn_map, heatmap, gallery = build_explanations(
-                            disp, scale, patches, res["attn"], top, cams, masks)
+                        with timed("inference (ViT features + heads)"):
+                            feats        = extract_features(model, patches)
+                            res          = run_inference(model, feats, clin, stats)
+                        with timed("input contributions"):
+                            contributions = compute_input_contributions(model, feats, res)   # None on error
+                        with timed("Grad-CAM + attention map"):
+                            top, cams, masks = vit_gradcam_patches(model, patches, res["clin_t"],
+                                                                   res["attn"], res["subtype_idx"], feats=feats)
+                            disp, scale  = slide["thumb"], slide["scale"]
+                            attn_map, heatmap, gallery = build_explanations(
+                                disp, scale, patches, res["attn"], top, cams, masks)
                         elapsed          = time.perf_counter() - t0
 
                         pid = save_patient(
@@ -611,10 +617,15 @@ def main_portal():
                         }
                         # Pictures become data URIs now (no media route on Streamlit Cloud); the display arrays
                         # are released, so only the small encoded strings stay in the session
-                        encode_case_images(st.session_state["data"])
+                        with timed("image encoding (data URIs)"):
+                            encode_case_images(st.session_state["data"])
                         st.session_state["run_key"] = run_key
+                        perf_record("analysis total", elapsed)
                         st.toast(f"Analysis complete ({len(patches)} patches, {elapsed:.1f}s)",
                                  icon=":material/check_circle:")
+                        # free the large arrays (patches, features, Grad-CAM maps, thumbnail) before the page is drawn
+                        del slide, patches, feats, top, cams, masks, disp, attn_map, heatmap
+                        gc.collect()
 
                     except SlideError as e:          # problem with the image: message is user-facing
                         st.error(f"Analysis failed: {e}")
@@ -820,7 +831,7 @@ def main_portal():
             is_template = data.get("summary_source") == TEMPLATE_SOURCE
 
             def run_summary():
-                with st.spinner("Writing the report sections via AI..."):
+                with st.spinner("Writing the report sections via AI (up to about 45 seconds)..."):
                     summary, source, err = generate_ai_summary(
                         data["er"], data["pr"], data["her2"],
                         display_sub, data["conf"], data["density"],
@@ -902,6 +913,12 @@ def main_portal():
                 ss = st.session_state
                 if ss.get("summary_req", 0) == ss.get("summary_done", 0) and not ss.get("summary_running"):
                     ss["summary_req"] = ss.get("summary_req", 0) + 1
+            # The AI report starts by itself the first time the report stage opens for this case (the results and
+            # explanation pages never wait for it). Once per case; Regenerate stays a click. AUTO_AI_REPORT=0 turns it off.
+            if (data["summary"] is None and not data.get("_auto_ai_requested")
+                    and (get_setting("AUTO_AI_REPORT", "1") or "1").strip().lower() not in ("0", "false", "no", "off")):
+                data["_auto_ai_requested"] = True
+                _request_summary()
             summary_busy = (st.session_state.get("summary_req", 0) != st.session_state.get("summary_done", 0)
                             or st.session_state.get("summary_running", False))
 

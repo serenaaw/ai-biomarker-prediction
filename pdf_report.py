@@ -1,5 +1,6 @@
 import os, io, time, logging
 from PIL import Image
+from perf import timed_fn
 from config import (
     ABOUT_NUMBERS, ABOUT_TASKS, active_metrics, BACKBONE_NAME, CLINICAL_DISPLAY, CONTRIB_CAPTION, her2_caution,
     AI_SERVICE_NOTE, LOW_TISSUE_WARNING, N_CLIN_WORD, SUBTYPE_NOT_IMAGE_ONLY, TEMPLATE_SOURCE
@@ -611,6 +612,7 @@ def _report_flags(d):
     return (flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else []) + ([cov] if cov else [])
             + ([pq] if pq else []))
 
+@timed_fn("PDF detailed")
 def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
                       clinician, summary, gallery=None,
                       age=None, tumour_size=None, hist_grade=None, ki67=None,
@@ -642,6 +644,7 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
     r.signoff(clinician)                                                  # 9
     return r.output()
 
+@timed_fn("PDF simple")
 def create_simple_report(d, clinician):
     """Short 'simple' report (2 pages at most): the same sections 1-7 and 9 in short form. Uses the AI-written
     simple sections when the case has an AI report (d['summary']), otherwise the fixed text. Heatmaps, the checklist,

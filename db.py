@@ -1,8 +1,9 @@
 import streamlit as st
-import os, re, time, logging, hmac
+import os, re, time, logging, hmac, threading
 import sqlite3
 import hashlib
 from config import DB_PATH, get_setting, SUMMARY_PROMPT_VERSION, TEMPLATE_SOURCE
+from perf import record, timed_fn
 
 # ── Database ───────────────────────────────────────────────────────────────────
 # Backend: the local SQLite file (DB_PATH) by default. If the DATABASE_URL setting (environment, .env or st.secrets) is
@@ -64,9 +65,10 @@ def _pg_sql(sql):
     return sql.replace("%", "%%").replace("?", "%s")
 
 class _PGConn:
-    """psycopg connection with the small part of the sqlite3 API this app uses."""
-    def __init__(self, conn):
-        self._conn = conn
+    """psycopg connection with the small part of the sqlite3 API this app uses. close() hands a healthy connection back
+    to the small pool below (any open transaction is rolled back first) instead of closing it."""
+    def __init__(self, conn, url=None):
+        self._conn, self._url = conn, url
     def execute(self, sql, params=()):
         cur = self._conn.cursor()
         cur.execute(_pg_sql(sql), tuple(params))
@@ -80,14 +82,76 @@ class _PGConn:
     def rollback(self):
         self._conn.rollback()
     def close(self):
-        self._conn.close()
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            _pool_put(conn, self._url)
+
+# Connection reuse: opening a PostgreSQL connection (TLS, login) costs far more than a query, and every page rerun runs
+# a few queries. Up to PG_POOL_MAX idle connections are kept per server process; each is used by one caller at a time.
+# One idle for more than PG_IDLE_CHECK_S is tested with SELECT 1 before reuse and replaced if it died (Neon suspends
+# an idle database after about 5 minutes, which drops its connections).
+PG_POOL_MAX = 4
+PG_IDLE_CHECK_S = 60
+_POOL = {"url": None, "idle": []}            # idle: [(psycopg connection, time it was returned)]
+_POOL_LOCK = threading.Lock()
+
+def _pool_get(url):
+    """A healthy idle connection for this URL, or None."""
+    with _POOL_LOCK:
+        if _POOL["url"] != url:              # another database (tests / tools): forget the old connections
+            old, _POOL["idle"], _POOL["url"] = _POOL["idle"], [], url
+        else:
+            old = []
+    for conn, _ in old:
+        _quiet_close(conn)
+    while True:
+        with _POOL_LOCK:
+            if not _POOL["idle"]:
+                return None
+            conn, since = _POOL["idle"].pop()
+        if conn.closed or conn.broken:
+            _quiet_close(conn)
+            continue
+        if time.monotonic() - since > PG_IDLE_CHECK_S:
+            try:
+                conn.execute("SELECT 1")
+                conn.rollback()
+            except Exception:
+                logging.getLogger("ummc.db").info("Idle database connection was stale; reconnecting")
+                _quiet_close(conn)
+                continue
+        return conn
+
+def _pool_put(conn, url):
+    try:
+        if not conn.closed and not conn.broken:
+            conn.rollback()                  # never hand on an open transaction
+            with _POOL_LOCK:
+                if _POOL["url"] == url and len(_POOL["idle"]) < PG_POOL_MAX:
+                    _POOL["idle"].append((conn, time.monotonic()))
+                    return
+    except Exception:
+        pass
+    _quiet_close(conn)
+
+def _quiet_close(conn):
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 def _pg_connect(url):
+    reused = _pool_get(url)
+    if reused is not None:
+        return _PGConn(reused, url)
     import psycopg
     last = None
     for wait in (*PG_CONNECT_WAITS, None):
         try:
-            return _PGConn(psycopg.connect(url, connect_timeout=PG_CONNECT_TIMEOUT_S))
+            t0 = time.perf_counter()
+            conn = psycopg.connect(url, connect_timeout=PG_CONNECT_TIMEOUT_S)
+            record("DB connect (new connection)", time.perf_counter() - t0)
+            return _PGConn(conn, url)
         except psycopg.OperationalError as e:   # dropped / sleeping database: retry briefly
             last = e
             logging.getLogger("ummc.db").warning("Database connection failed (%s); %s", type(e).__name__,
@@ -196,6 +260,7 @@ def _flag_legacy_hashes(conn):
         conn.executemany("UPDATE users SET must_change_password=1 WHERE id=?", [(i,) for i in legacy])
     conn.commit()
 
+@timed_fn("DB init (tables)")
 def init_db():
     conn = get_db()
     if is_postgres(conn):                 # tables created automatically on first connection
@@ -461,6 +526,7 @@ def next_patient_id():
         n += 1
     return f"A{n:03d}"
 
+@timed_fn("DB save patient")
 def save_patient(patient_id, age, tumour_size, hist_grade, ki67,
                  menopausal, lymph_nodes, laterality, family_history, uploaded_by):
     conn = get_db()
@@ -480,6 +546,7 @@ def save_patient(patient_id, age, tumour_size, hist_grade, ki67,
         conn.close()
     return pid
 
+@timed_fn("DB save prediction")
 def save_prediction(patient_db_id, case_id, er, pr, her2, subtype, conf, density,
                     er_prob=None, pr_prob=None, her2_prob=None, model_backbone=None):
     conn = get_db()
@@ -525,6 +592,7 @@ def get_cached_summary(patient_db_id, case_id):
         conn.close()
     return (row["summary"], row["summary_source"]) if row else None
 
+@timed_fn("DB save report PDF")
 def save_report_pdf(patient_db_id, pdf_bytes):
     conn = get_db()
     try:
@@ -545,6 +613,7 @@ def get_report_pdf(prediction_id):
         conn.close()
     return bytes(row["report_pdf"]) if row and row["report_pdf"] else None
 
+@timed_fn("DB Case History query")
 def get_history(scope, staff_id):
     """Case History rows. scope "all" (ADMIN_USERS only; the caller checks is_admin) -> every user's cases; anything
     else -> only staff_id's own cases. The old "specialist" role no longer widens the scope (treated as a doctor)."""
