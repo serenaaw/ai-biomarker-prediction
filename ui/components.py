@@ -16,6 +16,63 @@ from llm import (discordance, high_risk_features, needs_reliability_explainer, n
 from report_content import SUBTYPE_CONTENT
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+# Case images are embedded as base64 data URIs in HTML instead of st.image: on Streamlit Cloud (Starlette server)
+# the media route fails (gzip middleware "Expected ASGI message 'http.response.start'") and every picture breaks.
+IMG_MAX_SIDE, THUMB_MAX_SIDE, IMG_JPEG_QUALITY = 1600, 400, 85
+IMG_MISSING_TEXT = "Image not available for this case."
+
+def image_data_uri(img, max_side=IMG_MAX_SIDE, quality=IMG_JPEG_QUALITY):
+    """JPEG data URI of an RGB image array (or PIL image), long side scaled down to max_side; None if there is none."""
+    if img is None:
+        return None
+    import io, base64
+    import numpy as np
+    from PIL import Image
+    try:
+        im = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img).astype("uint8"))
+        im = im.convert("RGB")
+        w, h = im.size
+        s = min(1.0, max_side / max(w, h))
+        if s < 1.0:
+            im = im.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=quality, optimize=True)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:                      # a broken image must never break the page
+        return None
+
+def case_image_uri(data, key, max_side=IMG_MAX_SIDE):
+    """Data URI of data[key], encoded once per case and kept in the case's session data (reruns do not re-encode)."""
+    cache = data.setdefault("_img_uris", {})
+    if key not in cache or cache[key] is None:
+        cache[key] = image_data_uri(data.get(key), max_side)
+    return cache[key]
+
+def gallery_uris(data):
+    """[(patch URI, Grad-CAM overlay URI)] for the top-attention patches, encoded once per case."""
+    cache = data.setdefault("_img_uris", {})
+    if not cache.get("gallery"):
+        cache["gallery"] = [(image_data_uri(g.get("patch"), THUMB_MAX_SIDE), image_data_uri(g.get("overlay"), THUMB_MAX_SIDE))
+                            for g in (data.get("gallery") or [])]
+    return cache["gallery"]
+
+def encode_case_images(data):
+    """Encode every case picture now and release the display arrays (the PDF and Gemini only need the gallery)."""
+    for key in ("img", "attn_map", "heatmap"):
+        case_image_uri(data, key)
+        data[key] = None
+    gallery_uris(data)
+
+def html_image(uri, caption="", alt="", wrap_class=""):
+    """An <img> with its caption, or a short message if the picture is not available (never a broken icon)."""
+    if not uri:
+        return f'<div class="img-missing">{IMG_MISSING_TEXT}</div>'
+    img = f'<img src="{uri}" alt="{html.escape(alt or caption)}" style="width:100%;height:auto;display:block;">'
+    if wrap_class:
+        img = f'<div class="{wrap_class}">{img}</div>'
+    cap = f'<figcaption class="case-fig-cap">{html.escape(caption)}</figcaption>' if caption else ""
+    return f'<figure class="case-fig">{img}{cap}</figure>'
+
 @st.cache_data
 def get_base64(path):
     if os.path.exists(path):
