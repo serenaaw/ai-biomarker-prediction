@@ -552,8 +552,6 @@ class _ReportPDF:
         pdf.set_font("Helvetica", "", 8.5)
         pdf.cell(0, 4.5, f"Report generated: {time.strftime('%Y-%m-%d %H:%M:%S')}", new_x="LMARGIN", new_y="NEXT")
         self.note(REPORT_DISCLAIMER + (" " + extra if extra else ""))
-        pdf.set_font("Helvetica", "I", 7.5); pdf.set_text_color(*PDF_GREY)
-        pdf.cell(0, 3.8, f"Model: {BACKBONE_NAME}"); pdf.set_text_color(0, 0, 0)
 
     def output(self):
         return bytes(self.pdf.output())
