@@ -8,10 +8,14 @@ Usage:
               TEST_DATABASE_URL). Read from the environment / .env / st.secrets; never printed.
 
 Idempotent and additive: tables are created if missing; an account whose username already exists (any capitalisation)
-is skipped; a case whose case_id already exists is skipped (with its patient row). Nothing is ever deleted or updated.
+is skipped. A case is skipped only if an identical case is already there (same case ID, time, user, Patient ID,
+subtype, probability and stored PDF): older databases reuse case IDs, so the case ID alone is not unique. Duplicate
+cases are matched one for one, so every source case is copied exactly once and a second run adds nothing.
+Nothing is ever deleted or updated.
 Password hashes are copied unchanged (same PBKDF2 format, so existing passwords keep working).
 """
-import argparse, os, sqlite3, sys
+import argparse, hashlib, os, sqlite3, sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +25,30 @@ PATIENT_COLS = ["patient_id", "age", "tumour_size", "hist_grade", "ki67", "uploa
 PRED_COLS = ["case_id", "er_status", "pr_status", "her2_status", "molecular_subtype", "confidence", "tissue_density",
              "summary", "created_at", "report_pdf", "summary_source", "summary_prompt_version", "er_prob", "pr_prob",
              "her2_prob", "model_backbone"]
+
+
+def case_key(case_id, created_at, uploaded_by, patient_id, subtype, confidence, pdf):
+    """Identity of one saved case, the same on SQLite and PostgreSQL (the PDF by its SHA-256)."""
+    conf = None if confidence is None else round(float(confidence), 6)
+    digest = hashlib.sha256(bytes(pdf)).hexdigest() if pdf is not None else ""
+    return (case_id, created_at, uploaded_by, patient_id, subtype, conf, digest)
+
+
+def cases_to_copy(source_keys, target_keys):
+    """Indices of source cases still missing from the target, matching duplicates one for one."""
+    left = Counter(target_keys)
+    todo = []
+    for i, k in enumerate(source_keys):
+        if left[k] > 0:
+            left[k] -= 1                             # this copy is already there
+        else:
+            todo.append(i)
+    return todo
+
+
+CASE_SQL = ("SELECT pr.case_id, pr.created_at, p.uploaded_by, p.patient_id, pr.molecular_subtype, pr.confidence, "
+            "pr.report_pdf, p.id AS pid, pr.id AS prid FROM predictions pr JOIN patients p ON p.id = pr.patient_db_id "
+            "ORDER BY pr.id")
 
 
 def main():
@@ -59,14 +87,14 @@ def main():
             taken.add(r["staff_id"].lower()); added["users"] += 1
         dst.commit()
 
-        cases = {r[0] for r in dst.execute("SELECT case_id FROM predictions WHERE case_id IS NOT NULL")}
-        q = ("SELECT p.id AS pid, pr.id AS prid FROM predictions pr JOIN patients p ON p.id = pr.patient_db_id "
-             "ORDER BY pr.id")
-        for link in src.execute(q).fetchall():
-            pr = src.execute("SELECT * FROM predictions WHERE id=?", (link["prid"],)).fetchone()
-            if pr["case_id"] in cases:
-                skipped["cases"] += 1
+        target = [case_key(*r[:7]) for r in dst.execute(CASE_SQL).fetchall()]
+        links = src.execute(CASE_SQL).fetchall()
+        todo = set(cases_to_copy([case_key(*tuple(r)[:7]) for r in links], target))
+        skipped["cases"] = len(links) - len(todo)
+        for n, link in enumerate(links):
+            if n not in todo:
                 continue
+            pr = src.execute("SELECT * FROM predictions WHERE id=?", (link["prid"],)).fetchone()
             pt = src.execute("SELECT * FROM patients WHERE id=?", (link["pid"],)).fetchone()
             pvals = [pt[c] if c in have["patients"] else None for c in PATIENT_COLS]
             new_pid = db.insert_returning_id(
@@ -78,7 +106,7 @@ def main():
             dst.execute(f"INSERT INTO predictions (patient_db_id, {', '.join(PRED_COLS)}) "
                         f"VALUES (?, {', '.join('?' * len(PRED_COLS))})", [new_pid] + rvals)
             dst.commit()                              # one case at a time: an interrupted run can simply be repeated
-            cases.add(pr["case_id"]); added["cases"] += 1
+            added["cases"] += 1
     finally:
         dst.close(); src.close()
     print(f"users: {added['users']} added, {skipped['users']} already there; "
