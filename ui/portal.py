@@ -3,7 +3,7 @@ import gc, json, time, logging, html
 import numpy as np
 import hashlib
 from config import (
-    AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
+    AI_REPORT_SOURCE, AI_SERVICE_NOTE, BACKBONE_NAME, GRADCAM_LAYER, GRADE_NOT_PROVIDED, GRADE_REQUIRED_MSG, LOW_TISSUE_WARNING, PATCH_SIZE, SUBTYPE_COLOURS, SUBTYPE_TEXT, TEMPLATE_SOURCE,
     TILE_REFUSE_BELOW, get_setting, local_time
 )
 from db import (
@@ -19,7 +19,8 @@ from inference import compute_input_contributions, extract_features, run_inferen
 from xai import build_explanations, vit_gradcam_patches
 from llm import _strip_emoji, attention_share_note, generate_ai_summary, review_priority
 from pdf_report import ai_disclaimer, create_pdf_report, interpretation_basis, interpretation_items, narrative_sections
-from ai_report import parse_ai_summary, service_note_needed, service_note_text
+from ai_report import (generate_style_report, merge_style_result, parse_ai_summary, service_note_needed, service_note_text,
+                       style_state)
 from ui.components import (
     AGE_RANGE, case_flags, case_image_uri, create_simple_pdf_report, encode_case_images, gallery_uris, get_base64,
     html_image, NODES_RANGE, render_flow, render_logo,
@@ -824,46 +825,20 @@ def main_portal():
             doc_name    = reviewing_clinician(user)   # None -> blank line in the PDF
             display_sub = data["subtype"]   # the model's own subtype prediction
 
-            # Reuse a summary already generated for this case instead of calling the API again
+            # report-interp: the report page makes NO Gemini call when it opens. Each style (simple, detailed) is written
+            # by its own "Generate report" click: one Gemini request for that style only, with its own state (idle /
+            # generating / done) and its own result. A generated report is kept in session state and in this case's
+            # saved row (both styles in one stored JSON), so switching views, reruns or coming back never call again.
             case_key = data.get("case_id", data["file"])
-            if data["summary"] is None and data.get("patient_db_id"):
+            if data.get("summary") is None and data.get("patient_db_id") and not data.get("_cache_checked"):
+                data["_cache_checked"] = True
                 cached = get_cached_summary(data["patient_db_id"], case_key)
                 if cached:
                     data["summary"], data["summary_source"] = _strip_emoji(cached[0]), cached[1]
-                    data["summary_err"] = None
-            is_template = data.get("summary_source") == TEMPLATE_SOURCE
-
-            def run_summary():
-                with st.spinner("Writing the report sections via AI (up to about 45 seconds)..."),                         timed("AI report (Gemini calls + checks)"):
-                    summary, source, err = generate_ai_summary(
-                        data["er"], data["pr"], data["her2"],
-                        display_sub, data["conf"], data["density"],
-                        data.get("ki67"),
-                        er_c=data.get("er_c",0),
-                        pr_c=data.get("pr_c",0),
-                        her2_c=data.get("her2_c",0),
-                        age=data.get("age"),
-                        tumour_size=data.get("tumour_size"),
-                        hist_grade=data.get("hist_grade"),
-                        menopausal=data.get("menopausal"),
-                        lymph_nodes=data.get("lymph_nodes"),
-                        family_history=data.get("family_history",False),
-                        subtype_probs=data.get("subtype_probs"),
-                        n_patches=data.get("n_patches"),
-                        attn_vals=data.get("attn_vals"),
-                        contributions=data.get("contributions"),
-                        gallery=data.get("gallery"),
-                    )
-                    data["summary"], data["summary_source"], data["summary_err"] = summary, source, err
-                    st.session_state["data"] = data
-                    if data.get("patient_db_id"):
-                        update_summary(data["patient_db_id"], case_key, summary, source)
-                    st.rerun()
+            ss = st.session_state
 
             flags = case_flags(data)
             render_summary_strip(data, flags)
-            # task 4: note when fixed text is shown because the AI service failed or ran out of time
-            data["service_note"] = service_note_needed(data["summary"], data.get("summary_source"), data.get("summary_err"))
 
             st.markdown('<div class="section-title">Choose report style</div>', unsafe_allow_html=True)
             with st.container(key="report_style"):
@@ -872,158 +847,119 @@ def main_portal():
                     label_visibility="collapsed", key="report_style_choice",
                     format_func=lambda o: {"simple": ":material/checklist: Simple report",
                                            "detailed": ":material/article: Detailed report"}[o],
-                    captions=["1 page, key findings in bullet points",
+                    captions=["Key findings, about 2 pages",
                               "Full explanation with reliability, clinical context and heatmaps"])
 
-            # Detailed PDF (with AI summary) is still saved to the DB for Case History, as before
-            # PDFs are built once per (clinician, summary) and reused on later reruns
+            def _request_report(s):
+                """One request per click: only when none is pending or running for this style, and not a second click
+                arriving right after a request finished (a fast double click)."""
+                if (ss.get(f"ai_req_{s}", 0) == ss.get(f"ai_done_{s}", 0) and not ss.get(f"ai_running_{s}")
+                        and time.time() - ss.get(f"ai_last_{s}", 0.0) > 2.0):
+                    ss[f"ai_req_{s}"] = ss.get(f"ai_req_{s}", 0) + 1
+
+            ai = parse_ai_summary(data.get("summary"), data.get("summary_source"))
+            state = style_state(ai, style)
+            busy = (ss.get(f"ai_req_{style}", 0) != ss.get(f"ai_done_{style}", 0) or ss.get(f"ai_running_{style}", False))
             pdf_cache = data.setdefault("_pdf_cache", {})
-            detailed_pdf = None
-            detailed_key = ("detailed", doc_name, data["summary"], data.get("summary_source"), data.get("service_note"))
-            if data["summary"] and detailed_key in pdf_cache:
-                detailed_pdf = pdf_cache[detailed_key]
-            elif data["summary"]:
-                _t_pdf = time.perf_counter()
-                detailed_pdf = pdf_cache[detailed_key] = create_pdf_report(
-                    data.get("case_id", data["file"]), data["er"], data["pr"], data["her2"], display_sub,
-                    data["conf"], data["density"], doc_name, data["summary"],
-                    data.get("gallery"),
-                    summary_source=data.get("summary_source", "Gemini API"),
-                    er_c=data.get("er_c"), pr_c=data.get("pr_c"), her2_c=data.get("her2_c"),
-                    subtype_probs=data.get("subtype_probs"), slide_file=data["file"],
-                    age=data.get("age"), tumour_size=data.get("tumour_size"),
-                    hist_grade=data.get("hist_grade"), ki67=data.get("ki67"),
-                    patient_id=data.get("patient_id"),
-                    menopausal=data.get("menopausal"),
-                    lymph_nodes=data.get("lymph_nodes"),
-                    laterality=data.get("laterality"),
-                    family_history=data.get("family_history",False),
-                    low_tissue=data.get("low_tissue", False),
-                    attn_vals=data.get("attn_vals"),
-                    contributions=data.get("contributions"),
-                    service_note=data.get("service_note", False)
-                )
-                # Keep a copy in the DB so it can be re-downloaded from Case History
-                # Hash the content, not the bytes (the PDF embeds a timestamp that changes every rerun)
-                perf_record("PDF detailed", time.perf_counter() - _t_pdf)
-                pdf_hash = hashlib.sha256(f'{doc_name}|{data["summary"]}'.encode()).hexdigest()
-                if data.get("patient_db_id") and data.get("saved_pdf_hash") != pdf_hash:
-                    with timed("DB save report PDF"):
-                        save_report_pdf(data["patient_db_id"], detailed_pdf)
-                    data["saved_pdf_hash"] = pdf_hash
+            sig = json.dumps([(ai or {}).get(style), ((ai or {}).get("rejected") or {}).get(style),
+                              ((ai or {}).get("info") or {}).get(style)], sort_keys=True, ensure_ascii=False)
 
-            # One Gemini call per click: a click only queues a request when none is pending or
-            # running, and both summary buttons are disabled while one is. The request is marked
-            # as handled BEFORE the call, so a rerun during the call can never start a second one.
-            def _request_summary():
-                ss = st.session_state
-                if ss.get("summary_req", 0) == ss.get("summary_done", 0) and not ss.get("summary_running"):
-                    ss["summary_req"] = ss.get("summary_req", 0) + 1
-            # The AI report starts by itself the first time the report stage opens for this case (the results and
-            # explanation pages never wait for it). Once per case; Regenerate stays a click. AUTO_AI_REPORT=0 turns it off.
-            if (data["summary"] is None and not data.get("_auto_ai_requested")
-                    and (get_setting("AUTO_AI_REPORT", "1") or "1").strip().lower() not in ("0", "false", "no", "off")):
-                data["_auto_ai_requested"] = True
-                _request_summary()
-            summary_busy = (st.session_state.get("summary_req", 0) != st.session_state.get("summary_done", 0)
-                            or st.session_state.get("summary_running", False))
-
-            # ── Buttons ──
+            # ── Buttons: Download PDF only once this style has been generated ──
             b1, b2 = st.columns(2)
             with b1:
-                if style == "simple":
-                    simple_key = ("simple", doc_name, data["summary"], data.get("summary_source"))
+                st.button("Generate report" if state == "idle" else "Generate again", type="primary",
+                          icon=":material/auto_awesome:", width="stretch", key=f"gen_report_{style}",
+                          on_click=_request_report, args=(style,), disabled=busy)
+            with b2:
+                if state != "idle" and not busy and style == "simple":
+                    pdf_key = ("simple", doc_name, sig)
                     def _simple_pdf():
-                        # Built on the first click (not when the page opens), then reused
-                        if simple_key not in pdf_cache:
+                        # Built on the first click, then reused; never calls Gemini
+                        if pdf_key not in pdf_cache:
                             with timed("PDF simple"):
-                                pdf_cache[simple_key] = create_simple_pdf_report(data, doc_name)
-                        return pdf_cache[simple_key]
+                                pdf_cache[pdf_key] = create_simple_pdf_report(data, doc_name)
+                        return pdf_cache[pdf_key]
                     st.download_button(
                         "Download PDF", data=_simple_pdf,
                         file_name=f"UMMC_Report_{data.get('case_id', data['patient_id'])}_simple.pdf",
-                        mime="application/pdf", type="primary", icon=":material/download:",
-                        width="stretch", key="dl_simple")
-                elif detailed_pdf:
+                        mime="application/pdf", icon=":material/download:", width="stretch", key="dl_simple")
+                elif state != "idle" and not busy:
+                    pdf_key = ("detailed", doc_name, sig)
+                    if pdf_key not in pdf_cache:
+                        _t_pdf = time.perf_counter()
+                        pdf_cache[pdf_key] = create_pdf_report(
+                            data.get("case_id", data["file"]), data["er"], data["pr"], data["her2"], display_sub,
+                            data["conf"], data["density"], doc_name, data["summary"], data.get("gallery"),
+                            summary_source=data.get("summary_source"),
+                            er_c=data.get("er_c"), pr_c=data.get("pr_c"), her2_c=data.get("her2_c"),
+                            subtype_probs=data.get("subtype_probs"), slide_file=data["file"],
+                            age=data.get("age"), tumour_size=data.get("tumour_size"),
+                            hist_grade=data.get("hist_grade"), ki67=data.get("ki67"),
+                            patient_id=data.get("patient_id"), menopausal=data.get("menopausal"),
+                            lymph_nodes=data.get("lymph_nodes"), laterality=data.get("laterality"),
+                            family_history=data.get("family_history", False),
+                            low_tissue=data.get("low_tissue", False), attn_vals=data.get("attn_vals"),
+                            contributions=data.get("contributions"))
+                        perf_record("PDF detailed", time.perf_counter() - _t_pdf)
+                    detailed_pdf = pdf_cache[pdf_key]
+                    # Keep a copy in the DB so it can be re-downloaded from Case History (hash the content, not the
+                    # bytes: the PDF embeds a timestamp)
+                    pdf_hash = hashlib.sha256(f"{doc_name}|{sig}".encode()).hexdigest()
+                    if data.get("patient_db_id") and data.get("saved_pdf_hash") != pdf_hash:
+                        with timed("DB save report PDF"):
+                            save_report_pdf(data["patient_db_id"], detailed_pdf)
+                        data["saved_pdf_hash"] = pdf_hash
                     st.download_button(
                         "Download PDF", data=detailed_pdf,
                         file_name=f"UMMC_Report_{data.get('case_id', data['patient_id'])}.pdf",
-                        mime="application/pdf", type="primary", icon=":material/download:",
-                        width="stretch", key="dl_detailed")
-                else:
-                    st.button("Generate AI summary", type="primary", icon=":material/auto_awesome:",
-                              width="stretch", key="gen_summary",
-                              on_click=_request_summary, disabled=summary_busy)
-            with b2:
-                regen_label = "Regenerate summary" if data["summary"] else "Generate summary"
-                st.button(regen_label, icon=":material/refresh:", width="stretch",
-                          key="regen_summary", on_click=_request_summary, disabled=summary_busy)
+                        mime="application/pdf", icon=":material/download:", width="stretch", key="dl_detailed")
 
-            # Run a queued request (buttons above are already drawn disabled)
-            if st.session_state.get("summary_req", 0) != st.session_state.get("summary_done", 0):
-                st.session_state["summary_done"] = st.session_state["summary_req"]   # claim it first
-                st.session_state["summary_running"] = True
+            # Run a queued request for THIS style only (its button above is already drawn disabled)
+            if ss.get(f"ai_req_{style}", 0) != ss.get(f"ai_done_{style}", 0):
+                ss[f"ai_done_{style}"] = ss[f"ai_req_{style}"]     # claim it first: a rerun can never start a second call
+                ss[f"ai_running_{style}"] = True
                 try:
-                    run_summary()            # ends with st.rerun()
+                    with st.spinner("Writing the report, about 10 to 20 seconds"), timed(f"AI report {style}"):
+                        result = generate_style_report(data, style, data.get("gallery"))
+                        data["summary"] = merge_style_result(data.get("summary"), result)
+                        data["summary_source"] = AI_REPORT_SOURCE
+                        ss["data"] = data
+                        ss[f"ai_last_{style}"] = time.time()
+                        if data.get("patient_db_id"):
+                            update_summary(data["patient_db_id"], case_key, data["summary"], AI_REPORT_SOURCE)
+                    st.rerun()
                 finally:
-                    st.session_state["summary_running"] = False
+                    ss[f"ai_running_{style}"] = False
 
-            # ── Summary status ──
-            if data["summary"]:
-                _note = (service_note_text(parse_ai_summary(data["summary"], data.get("summary_source")), style)
-                         if data.get("service_note") else None)
-                if is_template and _note:
-                    st.markdown(f'<div class="notice notice-warn">{html.escape(_note)} Click Regenerate '
-                                'summary to try again.</div>', unsafe_allow_html=True)
-                elif is_template:
-                    st.markdown('<div class="notice notice-warn">AI summary unavailable: Gemini failed or its '
-                                'text broke a report rule, so the Interpretation was written from a fixed '
-                                'template using the same facts. Click Regenerate summary to try again (details '
-                                'are in the app log).</div>', unsafe_allow_html=True)
-                else:
-                    _ai = parse_ai_summary(data["summary"], data.get("summary_source")) or {}
-                    _kept = sum(len(v) for v in (_ai.get("rejected") or {}).values())
-                    st.markdown(f'<div class="notice notice-ok">Report sections written by '
-                                f'{html.escape(data.get("summary_source", "Gemini API"))}'
-                                + (f'; {_kept} section(s) failed a check and use the fixed template' if _kept else '')
-                                + '</div>', unsafe_allow_html=True)
-                    if _note:
-                        st.markdown(f'<div class="notice notice-warn">{html.escape(_note)}</div>',
-                                    unsafe_allow_html=True)
-
-            # ── Preview ──
-            meta = (f'<div class="rp-meta"><span><b>Case ID:</b> {html.escape(str(case_key))}</span>'
-                    f'<span><b>Patient ID:</b> {html.escape(str(data["patient_id"]))}</span>'
-                    f'<span><b>Slide file:</b> {html.escape(str(data["file"]))}</span>'
-                    f'<span><b>Reviewing clinician:</b> {html.escape(doc_name) if doc_name else "______________"}</span>'
-                    f'</div>')
-            def _narrative_html(style_):
-                return "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"   # task 7: no small source line
-                               for t, x, m in narrative_sections(data, data["summary"], data.get("summary_source"), style_))
-            if style == "simple" and parse_ai_summary(data["summary"], data.get("summary_source")):
-                st.markdown(f'<div class="report-preview">{meta}<h4>REPORT TEXT</h4>{_narrative_html("simple")}</div>',
-                            unsafe_allow_html=True)
-            elif style == "simple":
-                body = "".join(
-                    f'<h4>{html.escape(t.upper())}</h4><ul>'
-                    + "".join(f"<li>{html.escape(x)}</li>" for x in bullets) + "</ul>"
-                    for t, bullets in simple_report_sections(data))
-                st.markdown(f'<div class="report-preview">{meta}{body}</div>', unsafe_allow_html=True)
-            elif data["summary"]:
-                items, src = interpretation_items(data, data["summary"], data.get("summary_source"))
-                body = '<h4>REPORT TEXT</h4>' + _narrative_html("detailed")   # task 7: no "Source:" line
-                st.markdown(f'<div class="report-preview">{meta}{body}'
-                            f'<h4>ALSO IN THE PDF</h4><p>Report status, the provisional AI-assisted impression, the '
-                            f'summary table with reliability labels, the confirmation and work-up checklist, '
-                            f'management considerations for the MDT, follow-up, the top-attention patches with '
-                            f'Grad-CAM (areas the model relied on, not tumour boundaries), the pathologist review '
-                            f'checklist, input contributions, test-set performance and the sign-off block.</p></div>',
-                            unsafe_allow_html=True)
-                render_subtype_reference(display_sub)
+            # ── Status and preview of THIS style ──
+            if state == "idle":
+                st.markdown(f'<div class="custom-info">Click <b>Generate report</b> to create the {style} report '
+                            '(about 10 to 20 seconds).</div>', unsafe_allow_html=True)
             else:
-                st.markdown('<div class="custom-info"><strong>No AI summary yet</strong><br>Click '
-                            '<b>Generate AI summary</b> to create the detailed explanation. The simple '
-                            'report is available without it.</div>', unsafe_allow_html=True)
+                _note = service_note_text(ai, style)
+                if state == "done":
+                    _src = ((ai.get("info") or {}).get(style) or {}).get("source") or "Gemini API"
+                    st.markdown(f'<div class="notice notice-ok">Report sections written by {html.escape(_src)} and '
+                                'checked by the software.</div>', unsafe_allow_html=True)
+                if _note:
+                    st.markdown(f'<div class="notice notice-warn">{html.escape(_note)} Click Generate again to '
+                                'try again.</div>', unsafe_allow_html=True)
+                meta = (f'<div class="rp-meta"><span><b>Case ID:</b> {html.escape(str(case_key))}</span>'
+                        f'<span><b>Patient ID:</b> {html.escape(str(data["patient_id"]))}</span>'
+                        f'<span><b>Slide file:</b> {html.escape(str(data["file"]))}</span>'
+                        f'<span><b>Reviewing clinician:</b> {html.escape(doc_name) if doc_name else "______________"}</span>'
+                        f'</div>')
+                body = "".join(f"<p><b>{html.escape(t)}:</b> {html.escape(x)}</p>"
+                               for t, x, m in narrative_sections(data, data["summary"], data.get("summary_source"), style))
+                also = ("" if style == "simple" else
+                        '<h4>ALSO IN THE PDF</h4><p>Report status, the summary table with reliability labels, the '
+                        'confirmation and work-up checklist, the top-attention patches with Grad-CAM (areas the model '
+                        'relied on, not tumour boundaries), the pathologist review checklist, input contributions and '
+                        'the sign-off block.</p>')
+                st.markdown(f'<div class="report-preview">{meta}<h4>REPORT TEXT</h4>{body}{also}</div>',
+                            unsafe_allow_html=True)
+                if style == "detailed":
+                    render_subtype_reference(display_sub)
         else:
             st.markdown(
                 '<div class="custom-info"><strong>No Analysis Found</strong>'

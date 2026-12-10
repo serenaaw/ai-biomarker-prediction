@@ -38,7 +38,7 @@ def attention_share_note(attn_vals, k=ATTN_SHARE_TOP_K):
     return f"Top-{min(k, len(a))} patches carry {share:.1f}% of total attention ({len(a)} patches in bag)."
 
 def clinical_consistency_flags(subtype, surrogate, ki67, hist_grade, er_c=None, pr_c=None,
-                               subtype_probs=None):
+                               subtype_probs=None, er=None, pr=None):
     """Combinations of model outputs and clinical inputs that a clinician should double-check."""
     flags = []
     tie = subtype_tie_flag(subtype_probs)
@@ -60,9 +60,11 @@ def clinical_consistency_flags(subtype, surrogate, ki67, hist_grade, er_c=None, 
     if subtype == "Luminal A" and (hist_grade == 3 or (ki67 is not None and ki67 > 20)):
         flags.append("A Luminal A prediction alongside high-grade or high-proliferation features "
                      "should prompt consideration of Luminal B.")
-    for name, p in (("ER", er_c), ("PR", pr_c)):
-        if p is not None and 40 <= p <= 60:
-            flags.append(f"{name} probability ({p}%) is close to 50%, so the predicted {name} "
+    for name, p, st_ in (("ER", er_c, er), ("PR", pr_c, pr)):
+        if p is not None and abs(float(p) - 50) <= MARKER_INDETERMINATE_BAND:
+            # report-interp: the same figure as the receptor table (probability of the positive class)
+            pos = float(p) if st_ in (None, "Positive") else 100 - float(p)
+            flags.append(f"{name} probability ({pos:.1f}% positive) is close to 50%, so the predicted {name} "
                          "status is indeterminate.")
     return flags
 
@@ -229,14 +231,50 @@ def indeterminate_receptors(d):
     """Receptors whose probability is within the indeterminate band around 50% (e.g. ['ER', 'PR'])."""
     return [m for m in ("ER", "PR", "HER2") if marker_status(d.get(m.lower()), d.get(f"{m.lower()}_c")) == "Indeterminate"]
 
+def _join(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
 def agreement_not_assessable(d):
-    """The sentence used instead of agree / disagree / imply when a receptor is indeterminate, else None."""
+    """The sentence used instead of agree / disagree / imply when a receptor is indeterminate, else None.
+    report-interp: names exactly the receptors that are indeterminate ("ER is indeterminate"), and says when the other
+    receptors do not fit the predicted subtype either (e.g. "PR is negative")."""
     ind = indeterminate_receptors(d)
-    if "ER" in ind or "PR" in ind:
-        return AGREEMENT_NOT_ASSESSABLE_ER_PR
-    if "HER2" in ind:
-        return AGREEMENT_NOT_ASSESSABLE_HER2
-    return None
+    if not ind:
+        return None
+    if not ("ER" in ind or "PR" in ind) and "HER2" not in ind:
+        return None
+    conflict = receptor_conflict(d)
+    if conflict:
+        return (f"{conflict['text']} Agreement with the predicted subtype cannot be confirmed until IHC is available.")
+    verb = "is" if len(ind) == 1 else "are"
+    return f"{_join(ind)} {verb} indeterminate, so receptor agreement with the predicted subtype cannot be fully assessed."
+
+SUBTYPE_PATTERN = {"Luminal A": "ER or PR positive, HER2 negative", "Luminal B": "ER or PR positive, HER2 negative",
+                   "HER2(+)": "HER2 positive", "Triple Negative": "ER, PR and HER2 negative"}
+
+def receptor_conflict(d):
+    """report-interp: the predicted receptors that do not fit the predicted subtype, with their exact status
+    ({'issues': [("ER", "indeterminate"), ("PR", "negative")], 'text': "ER is indeterminate and PR is negative, which
+    does not fit the usual Luminal A pattern (ER or PR positive, HER2 negative)."}), or None when they fit."""
+    sub = d.get("subtype")
+    st_ = {m: marker_status(d.get(m.lower()), d.get(f"{m.lower()}_c")) for m in ("ER", "PR", "HER2")}
+    issues = []
+    if sub in ("Luminal A", "Luminal B"):
+        if "Positive" not in (st_["ER"], st_["PR"]):
+            issues += [(m, st_[m].lower()) for m in ("ER", "PR")]
+        if st_["HER2"] != "Negative":
+            issues.append(("HER2", st_["HER2"].lower()))
+    elif sub == "Triple Negative":
+        issues = [(m, st_[m].lower()) for m in ("ER", "PR", "HER2") if st_[m] != "Negative"]
+    elif sub == "HER2(+)":
+        if st_["HER2"] != "Positive":
+            issues.append(("HER2", st_["HER2"].lower()))
+    else:
+        return None
+    if not issues:
+        return None
+    said = _join([f"{m} is {s}" for m, s in issues])
+    return {"issues": issues, "text": f"{said}, which does not fit the usual {sub} pattern ({SUBTYPE_PATTERN[sub]})."}
 
 def _receptor_agreement_sentence(subtype, er, pr, her2):
     """receptor_subtype_agreement() as a plain sentence."""
@@ -329,6 +367,15 @@ def larger_or_node_positive(d):
     except (TypeError, ValueError):
         big = False
     return big or node_positive(d.get("lymph_nodes"))
+
+def small_node_negative(d):
+    """report-interp: True only for a tumour of 20 mm or less with N0 (both entered): only then is the Luminal A
+    "chemotherapy often adds little benefit" line shown (never alongside the options for positive nodes)."""
+    try:
+        small = d.get("tumour_size") not in (None, "") and float(d["tumour_size"]) <= 20
+    except (TypeError, ValueError):
+        small = False
+    return small and str(d.get("lymph_nodes") or "") == "N0"
 
 def larger_or_node_positive_lead(d):
     """'With a tumour over 20 mm' / 'With positive lymph nodes' / both (as entered), for the conditional bullets."""
@@ -543,6 +590,108 @@ def provisional_impression(d):
     lines.append(f"Overall confidence: {level}. Not a diagnosis: requires IHC confirmation and pathologist verification.")
     return lines
 
+# ── report-interp: "What this means" (one paragraph), from signals computed here ──────────────────────────────────
+LIFT_MIN_POINTS = 15     # image alone -> with inputs: a rise of this many points means the inputs carried much of it
+MAX_SIGNALS = 3          # the paragraph covers the 3 highest-priority signals (3 to 5 sentences in all)
+
+def image_alone_top(d):
+    """(subtype, probability %) that the image alone gives (all clinical inputs at the training average), or None."""
+    sc = (d.get("contributions") or {}).get("subtype") or {}
+    allp = sc.get("reference_all")
+    if allp:
+        k = max(allp, key=allp.get)
+        return k, float(allp[k])
+    if sc.get("reference") is not None:
+        return d["subtype"], float(sc["reference"])
+    return None
+
+def interpretation_signals(d, gallery=None):
+    """Signals for "What this means", highest priority first: [{'id', 'detailed', 'simple', 'words'}]. 'detailed' and
+    'simple' are the fixed sentences (also given to Gemini to phrase); 'words' = groups of words, one of each group
+    must appear in an AI paragraph that covers the signal. Never more than 2 numbers in all (only 'inputs_lifted')."""
+    sub = d["subtype"]
+    level, _ = overall_confidence(sub, d.get("conf"), d.get("subtype_probs"))
+    dis = discordance(d)
+    # an indeterminate result: no signal sentence names the subtype (it would read as the likely answer)
+    vl = level == VERY_LOW or bool(dis and any(not r.startswith("Overall confidence is") for r in dis["reasons"]))
+    name = "the top subtype" if vl else sub
+    out = []
+    if level == VERY_LOW:
+        out.append({"id": "indeterminate", "words": [("indeterminate", "too close", "not settled", "could not",
+                                                       "uncertain", "unclear")],
+                    "detailed": "The top two subtypes are too close to call.",
+                    "simple": "The model could not clearly choose one subtype."})
+    elif level == "low":
+        out.append({"id": "low_confidence", "words": [("low confidence", "confidence is low", "not very sure",
+                                                        "weak", "uncertain", "less sure")],
+                    "detailed": "Overall confidence is low, so the subtype is a weak call.",
+                    "simple": "The model is not very sure about the subtype."})
+    conflict = receptor_conflict(d)
+    if conflict:
+        words = [(m,) for m, _ in conflict["issues"]] + [tuple(dict.fromkeys(s for _, s in conflict["issues"]))]
+        names = _join([f"{m} is {s}" for m, s in conflict["issues"]])
+        text = (conflict["text"] if not vl else
+                f"{names}, which does not fit the usual pattern of the top subtype ({SUBTYPE_PATTERN[sub]}).")
+        out.append({"id": "receptor_conflict", "words": words, "detailed": text,
+                    "simple": f"The receptor results ({names}) do not match the usual pattern of {name}."})
+    top = image_alone_top(d)
+    sc = (d.get("contributions") or {}).get("subtype") or {}
+    if top and sc.get("full") is not None:
+        img_sub, img_p = top
+        full = float(sc["full"])
+        if img_sub != sub:
+            out.append({"id": "inputs_lifted", "words": [("image",), ("clinical", "inputs", "details")],
+                        "detailed": f"From the image alone the model favoured {img_sub} ({img_p:.1f}%); this patient's "
+                                    f"clinical inputs moved the result to {name}, so they carried much of the prediction.",
+                        "simple": f"The image alone pointed to {img_sub}; the patient's details (age, size, grade, "
+                                  f"nodes) changed the result to {name}."})
+        elif full - float(sc.get("reference", full)) >= LIFT_MIN_POINTS:
+            ref = float(sc["reference"])
+            out.append({"id": "inputs_lifted", "words": [("image",), ("clinical", "inputs", "details")],
+                        "detailed": f"From the image alone {name} was {ref:.1f}%; this patient's clinical inputs raised "
+                                    f"it to {full:.1f}%, so they carried much of the prediction.",
+                        "simple": f"The image alone gave a lower result for {name}; the patient's details (age, size, "
+                                  "grade, nodes) raised it."})
+    q = patch_quality(gallery if gallery is not None else d.get("gallery"))
+    poor = len(q) >= 2 and sum(x["poor"] for x in q) >= 2
+    low_cov = coverage_flag(d.get("density")) is not None
+    if poor or low_cov or d.get("low_tissue"):
+        # (worded differently from the patch description, which gives the detail)
+        out.append({"id": "image_quality", "words": [("tissue", "artefact", "artifact", "blur", "dark", "coverage",
+                                                       "image quality", "unclear")],
+                    "detailed": ("Image quality limits this result (unclear top patches), so it may reflect the image "
+                                 "rather than the tumour." if poor else
+                                 "The image has little tissue, so it may not represent the tumour."),
+                    "simple": "The image has little tissue or unclear areas, so the result may be less dependable."})
+    if all(marker_reliability(m, d.get(f"{m.lower()}_c")) == "Low" for m in ("ER", "PR", "HER2")):
+        out.append({"id": "all_receptors_low", "words": [("reliab",)],
+                    "detailed": "All three receptor results have Low reliability, so none of them should be used "
+                                "before IHC.",
+                    "simple": "All three receptor results are of Low reliability, so laboratory tests are needed."})
+    if not out:
+        out.append({"id": "consistent", "words": [("fit", "agree", "consistent", "match")],
+                    "detailed": f"The predicted receptors fit {name}, confidence is {level} and the image has adequate "
+                                "tissue, so the result is internally consistent.",
+                    "simple": f"The receptor results fit {name} and the model is reasonably sure."})
+    return out[:MAX_SIGNALS]
+
+def what_this_means_fixed(d, style, gallery=None):
+    """The fixed "What this means" paragraph (3 to 5 sentences) from the same signals the AI is given."""
+    sub = d["subtype"]
+    sig = interpretation_signals(d, gallery)
+    dis = discordance(d)
+    first = ((dis or {}).get("prioritise") or "").split(";")[0].split(" by IHC")[0].split(" (")[0] or weakest_receptor(d)[0]
+    vl = confidence_very_low(d) or bool(dis and any(not r.startswith("Overall confidence is") for r in dis["reasons"]))
+    if style == "simple":
+        lead = (f"The computer model's top match, {sub}, is uncertain and cannot be relied on yet." if vl else
+                f"The computer model's closest match is {sub}.")
+        end = "The laboratory tests (IHC) and the pathologist decide the final result."
+    else:                       # an indeterminate result is never presented as the likely subtype
+        lead = (f"The model's top match, {sub}, is indeterminate." if vl else
+                f"The model's best match for this slide is {sub}.")
+        end = f"Next step: confirm {first} first by IHC; the AI result is not a diagnosis."
+    return " ".join([lead] + [s[style] for s in sig] + [end])
+
 def conditional_workup(d):
     """Extra work-up rows that depend on this patient: germline BRCA1/2 testing (Triple Negative, age 60 or
     under) and systemic staging imaging (node-positive)."""
@@ -588,7 +737,7 @@ def template_interpretation(f):
     l2 = (f"Overall confidence is {f['overall_confidence']}"
           + (f": the top two subtypes are {f['margin_percentage_points']} percentage points apart."
              if f["margin_percentage_points"] != "not available" else ".")
-          + " The probabilities are raw model outputs, not the chance that the prediction is correct.")
+          )   # report-interp: the raw-output sentence is printed once, under the receptor table
     if f["image_alone"] == "not available":
         l3 = "Input contributions are not available for this case."
         l4 = "Input contributions are not available for this case."
@@ -780,9 +929,10 @@ def _with_fixed_patch_line(text):
 def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
                         er_c=0, pr_c=0, her2_c=0, age=None, tumour_size=None, hist_grade=None,
                         menopausal=None, lymph_nodes=None, family_history=False,
-                        subtype_probs=None, n_patches=None, attn_vals=None, contributions=None, gallery=None):
-    """AI-written narrative sections for both reports (ai_report.py): (summary, source, error).
-    One Gemini call (JSON, both styles) from FACTS + the reviewed CONTENT_BANK (+ up to 3 patches); every section is
+                        subtype_probs=None, n_patches=None, attn_vals=None, contributions=None, gallery=None,
+                        styles=("simple", "detailed")):
+    """AI-written sections (ai_report.py): (summary, source, error), one Gemini request per report style in `styles`.
+    Older description: One Gemini call (JSON, both styles) from FACTS + the reviewed CONTENT_BANK (+ up to 3 patches); every section is
     checked; one whole-call retry; sections still failing keep their fixed text. If no section is usable, or Gemini is
     unavailable, the fixed template is returned with TEMPLATE_SOURCE, as before. Only rule categories are logged,
     never the generated text. menopausal / n_patches etc. are accepted for old callers."""
@@ -790,10 +940,8 @@ def generate_ai_summary(er, pr, her2, subtype, confidence, density, ki67,
     d = dict(er=er, pr=pr, her2=her2, subtype=subtype, conf=confidence, ki67=ki67, er_c=er_c, pr_c=pr_c,
              her2_c=her2_c, age=age, tumour_size=tumour_size, hist_grade=hist_grade, lymph_nodes=lymph_nodes,
              subtype_probs=subtype_probs, contributions=contributions, density=density)
-    summary, source, err = generate_ai_report(d, gallery)
-    if summary is None:
-        return template_interpretation(report_facts(d)), TEMPLATE_SOURCE, err
-    return summary, source, None
+    # report-interp: one request per style in `styles` (the app asks for one style per click)
+    return generate_ai_report(d, gallery, styles)
 
 # Emoji / pictographs (incl. variation selectors, ZWJ, keycaps, tag sequences). Arrows,
 # dashes and maths symbols are left alone; the PDF's _latin1 handles those.
@@ -827,12 +975,15 @@ def is_daily_quota(status, message):
     return bool(re.search(r"per ?day|PerDay|free[_ ]tier", message or "", re.I)) or (delay is not None
                                                                                      and delay > GEMINI_DAILY_QUOTA_DELAY_S)
 
-def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
+def _call_gemini(prompt, images=None, response_schema=None, deadline=None, timeout_s=None, min_left_s=None):
     """Try each model in the chain. `images`: optional list of JPEG bytes, sent as image parts before the text prompt.
     `response_schema`: optional JSON schema (structured output, the reply is JSON). `deadline`: time.monotonic() value
     after which no new call is started (the report's time budget). Retry policy: a daily / free-tier 429 moves to the
     next model at once; a per-minute 429 waits GEMINI_RETRY_WAITS; 503/504 get at most GEMINI_5XX_ATTEMPTS attempts per
-    model; timeouts and other errors move to the next model. Returns (text, model, last_error)."""
+    model; timeouts and other errors move to the next model. `timeout_s`: per-request timeout (report-interp: 25 s for the
+    first request, 20 s for the retry); `min_left_s`: no request starts with less time than this left (default
+    GEMINI_MIN_CALL_S). Returns (text, model, last_error)."""
+    min_left = GEMINI_MIN_CALL_S if min_left_s is None else min_left_s
     api_key = get_setting("GEMINI_API_KEY")   # environment / .env first, then st.secrets
     if not api_key:
         log.error("Gemini call skipped: GEMINI_API_KEY not set in .env")
@@ -846,11 +997,13 @@ def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
         n_5xx = 0
         for attempt in range(len(GEMINI_RETRY_WAITS) + 1):
             remaining = left()
-            if remaining is not None and remaining < GEMINI_MIN_CALL_S:
+            if remaining is not None and remaining < min_left:
                 log.warning("Gemini call not started: the time budget for this report is used up (%ds)",
                             GEMINI_TIME_BUDGET_S)
                 return None, None, "time budget exceeded"
-            timeout_ms = GEMINI_TIMEOUT_MS if remaining is None else int(min(GEMINI_TIMEOUT_MS, remaining * 1000))
+            timeout_ms = GEMINI_TIMEOUT_MS if timeout_s is None else int(min(GEMINI_TIMEOUT_MS, timeout_s * 1000))
+            if remaining is not None:
+                timeout_ms = int(min(timeout_ms, remaining * 1000))
             # SDK retries disabled; retries are handled here so each attempt is logged. The timeout never runs past
             # the report's time budget.
             client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(
@@ -895,7 +1048,7 @@ def _call_gemini(prompt, images=None, response_schema=None, deadline=None):
                 if status in GEMINI_5XX and n_5xx >= GEMINI_5XX_ATTEMPTS:
                     break
                 remaining = left()
-                if remaining is not None and remaining - wait < GEMINI_MIN_CALL_S:
+                if remaining is not None and remaining - wait < min_left:
                     break   # no time for another attempt on this model
                 time.sleep(wait)
     return None, None, last_err

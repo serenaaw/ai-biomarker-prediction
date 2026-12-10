@@ -159,7 +159,7 @@ CONTRIB_CAPTION  = (f"Exact Shapley values for the {N_CLIN_WORD} clinical featur
                     "Shows reliance, not causation.")
 
 # Bump when the summary prompt changes: cached summaries from older versions are regenerated
-SUMMARY_PROMPT_VERSION = 11  # v11 K2: narrative, no repetition, patch measures, rule-made work-up lines; v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
+SUMMARY_PROMPT_VERSION = 12  # v12 report-interp: one call per report style, on demand; "What this means" from computed signals; v11 K2: narrative, no repetition, patch measures, rule-made work-up lines; v10 ai-report: Gemini writes the report's narrative sections as JSON; v9 report-richer: Narrative + Patch description
                              # section 3; v7 redesigned report: Gemini writes only the five-line Interpretation;
                              # v8 Gemini also sees the top 3 attention patches and adds a patch description
                              # and a general management context (word filter removed)
@@ -180,10 +180,21 @@ GEMINI_DAILY_QUOTA_DELAY_S = 60
 GEMINI_TIME_BUDGET_S  = 45
 GEMINI_MIN_CALL_S     = 10            # no new call is started with less time than this left in the budget (the API
                                       # refuses a request with a shorter deadline: 400 seen with ~5 s left)
+# report-interp: one report style per call. The first request may take at most GEMINI_FIRST_TIMEOUT_S and the retry (only the
+# sections that failed a check) at most GEMINI_RETRY_TIMEOUT_S, and the retry starts only with GEMINI_RETRY_MIN_LEFT_S or more
+# left in the GEMINI_TIME_BUDGET_S budget, so one slow request (a 504 after 35 s was seen) cannot use up the whole budget.
+GEMINI_FIRST_TIMEOUT_S = 25
+GEMINI_RETRY_TIMEOUT_S = 20
+GEMINI_RETRY_MIN_LEFT_S = 20
 # Thinking effort for the gemini-3 models ("low" keeps one report call well inside the time budget; measured
 # ~40 s with the default effort). Other models keep their own default. Set GEMINI_THINKING_LEVEL to change it.
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
-AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."
+AI_SERVICE_NOTE       = "Some sections use fixed text because the AI service was unavailable."   # old wording (kept for old callers)
+# report-interp: the fallback note gives the true reason for each section that uses fixed text
+AI_NOTE_CHECKS        = "Fixed text is used for {sections} because the AI-written text did not pass the automatic checks."
+AI_NOTE_SERVICE       = "Fixed text is used for {sections} because the AI service {reason}."
+AI_NOTE_RETRY_BLOCKED = "A second attempt was not possible because the AI service {reason}."
+AI_REPORT_SOURCE      = "AI report (per style)"   # summary_source of the per-style AI report (version 12)
 # Report and Case History times are Malaysian time (Asia/Kuala_Lumpur, UTC+8, no daylight saving), also on a cloud
 # server that runs on UTC. A fixed offset needs no time-zone database (Windows has none without tzdata).
 APP_TZ = timezone(timedelta(hours=8), "MYT")

@@ -1,26 +1,16 @@
-STYLE: simple report (at most 2 pages), about half the length of the detailed report.
+STYLE: simple report (at most 2 pages), in plain language a clinician can read in one minute.
 Write 1 to 3 short sentences per section, specific to this patient.
-mdt_summary: 3 short lines (one per line): the provisional AI-assisted impression, how sure it is, and the
-most important test to confirm next.
-Do not write patch_description (the simple report has no patches).
-narrative: 3 to 4 sentences (see rule 10).
-follow_up_plan: 2 sentences (see rule 12).
-discordance_explanation: only if FACTS says discordant or very_low_confidence is true; otherwise leave it out.
+There is no MDT summary in the simple report (the impression is enough).
+what_this_means: 3 to 5 short, plain sentences (see rule 10); use each signal's "plain wording".
+follow_up_plan: 2 sentences that still contain all four items of rule 12.
+There is no patch description in the simple report.
 
 # Machine-read limits (characters per section). The app rejects a section above its limit.
-LIMIT mdt_summary 300
-LIMIT narrative 700
-LIMIT impression 240
-LIMIT what_was_predicted 260
-LIMIT confidence_reasoning 260
-LIMIT image_vs_clinical 220
-LIMIT clinical_inputs 260
-LIMIT receptor_subtype_agreement 220
-LIMIT patient_risk_features 220
-LIMIT discordance_explanation 240
-LIMIT management_discussion 320
-LIMIT follow_up_plan 340
+LIMIT impression 300
+LIMIT what_this_means 620
+LIMIT management_discussion 480
+LIMIT follow_up_plan 400
 
 # Machine-read sentence counts (min max). The app rejects a section outside the range.
-SENTENCES narrative 3 4
-SENTENCES follow_up_plan 2 2
+SENTENCES what_this_means 3 5
+SENTENCES follow_up_plan 2 3
