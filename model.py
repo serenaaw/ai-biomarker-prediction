@@ -30,9 +30,36 @@ def available_cpus():
             continue
     return n
 
-# Never more PyTorch threads than usable cores (only ever lowered, so a normal PC keeps PyTorch's own default)
-if available_cpus() < torch.get_num_threads():
-    torch.set_num_threads(available_cpus())
+def _cgroup_quota_text():
+    """The raw cgroup CPU quota as read (for the start-up log line), or 'none found'."""
+    for f in ("/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"):
+        try:
+            with open(f) as fh:
+                return f"{f}={fh.read().strip()}"
+        except OSError:
+            continue
+    return "none found"
+
+def _set_torch_threads():
+    """Never more PyTorch threads than usable cores (only ever lowered, so a normal PC keeps PyTorch's own default).
+    TORCH_THREADS (environment or Streamlit secret) sets the count explicitly, for hosts whose container does not show
+    its CPU limit (the host's cores are then reported). One log line says what was found and used."""
+    from config import get_setting
+    default = torch.get_num_threads()
+    raw = (get_setting("TORCH_THREADS") or "").strip()
+    try:
+        wanted = int(raw) if raw else None
+    except ValueError:
+        wanted = None
+    if wanted and wanted >= 1:
+        torch.set_num_threads(min(wanted, os.cpu_count() or wanted))
+    elif available_cpus() < default:
+        torch.set_num_threads(available_cpus())
+    from perf import log as _perf_log
+    _perf_log.info("CPU: os.cpu_count=%s usable=%s cgroup quota %s TORCH_THREADS=%s -> torch threads %s",
+                   os.cpu_count(), available_cpus(), _cgroup_quota_text(), raw or "unset", torch.get_num_threads())
+
+_set_torch_threads()
 
 # ── Model Architecture ─────────────────────────────────────────────────────────
 # ViT config (must match training) — from 04_gradcam_vit.ipynb

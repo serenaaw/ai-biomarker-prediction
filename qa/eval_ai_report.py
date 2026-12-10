@@ -2,7 +2,7 @@
 
 For each case it builds the same FACTS and CONTENT_BANK as the app (ai_report.py) from the saved test predictions
 (results/vit_no_ki67_test_predictions.npz, 159 patients of results/split_ids.json "test") and the patient's BCNB
-clinical values, calls Gemini once (plus one retry if a section fails), runs every validator, and prints: the pass
+clinical values, calls Gemini once per report style (plus one retry of the failed sections), runs every validator, and prints: the pass
 rate per section, the number of retries and fallbacks, and the text of every violation. No patient names exist in
 BCNB; only the numeric BCNB ID is printed. No images are sent (the test predictions have no patches), so
 patch_description is not evaluated. Input contributions are "not available" (they need the image features).
@@ -83,18 +83,21 @@ def main():
             print(f"[{done:2d}/{a.n}] BCNB {pid}: no usable AI text ({err})")
             continue
         ai = json.loads(summary)
-        retries += ai.get("retries", 0)
+        # report-interp: one request per style; requests beyond the first per style are retries
+        n_retry = sum(max(0, (ai.get("info", {}).get(s, {}).get("requests") or 1) - 1) for s in R.STYLES)
+        viol = {s: ai.get("info", {}).get(s, {}).get("violations", {}) for s in R.STYLES}
+        retries += n_retry
         for s in R.STYLES:
             for k in R.expected_keys(s, facts, False):
                 per_section[f"{s}.{k}"][1] += 1
                 if k in ai[s]:
                     per_section[f"{s}.{k}"][0] += 1
-            for k, kinds in ai["violations"][s].items():
+            for k, kinds in viol[s].items():
                 fallbacks += 1
                 violations.append((pid, f"{s}.{k}", kinds))
-        cases.append({"bcnb_id": pid, "source": source, "retries": ai.get("retries", 0),
-                      "rejected": ai["rejected"], "violations": ai["violations"]})
-        print(f"[{done:2d}/{a.n}] BCNB {pid}: {top} {subs[top]:.1f}%, retries={ai.get('retries', 0)}, "
+        cases.append({"bcnb_id": pid, "source": source, "retries": n_retry,
+                      "rejected": ai["rejected"], "violations": viol})
+        print(f"[{done:2d}/{a.n}] BCNB {pid}: {top} {subs[top]:.1f}%, retries={n_retry}, "
               f"fallback sections={sum(len(v) for v in ai['rejected'].values())}")
     print(f"\nCases: {done}; calls with no usable AI text: {errors}; retries: {retries}; fallback sections: {fallbacks}")
     print(f"\n{'Section':38s} {'pass rate':>10s}")

@@ -67,8 +67,12 @@ SUBTYPE_CONTENT = {
         ],
         "confirmation_workup": None,
         "management_considerations": [
-            "If hormone-receptor positivity is confirmed, endocrine therapy is the main systemic treatment class; "
-            "chemotherapy often adds little benefit, and a genomic assay may help decide, per local guideline.",
+            "If hormone-receptor positivity is confirmed, endocrine therapy is the main systemic treatment class, per "
+            "local guideline.",
+        ],
+        # report-interp: only for a tumour of 20 mm or less with N0 (never alongside "larger_or_node_positive")
+        "small_node_negative": [
+            "Chemotherapy often adds little benefit, and a genomic assay may help decide, per local guideline.",
         ],
         "larger_or_node_positive": [
             "Chemotherapy, extended endocrine therapy or, before menopause, ovarian function suppression may be "
@@ -164,6 +168,7 @@ for _name, _c in SUBTYPE_CONTENT.items():
 # Every management and follow-up statement for clinical review (the reviewer signs the header of this file)
 DRAFT_FOR_CLINICAL_REVIEW = ([COMMON_BRCA_TESTING]
                              + [x for _c in SUBTYPE_CONTENT.values()
-                                for x in _c["management_considerations"] + _c["larger_or_node_positive"]]
+                                for x in _c["management_considerations"] + _c["larger_or_node_positive"]
+                                + _c.get("small_node_negative", [])]
                              + [x for _c in SUBTYPE_CONTENT.values() for x in _c["follow_up"]
                                 if x.startswith(("Late recurrence", "Recurrence can occur", "Recurrence risk is highest"))])

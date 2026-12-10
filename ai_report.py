@@ -1,27 +1,33 @@
 """AI-written narrative sections for both PDF reports (simple and detailed).
 
-Gemini receives FACTS (computed here), the CONTENT_BANK (reviewed statements from report_content.py) and, for the
-detailed report, up to 3 patch images. It returns JSON with one string per section (schema below). Every section is
-checked on its own (validate_section); one whole-call retry; any section still failing falls back to the existing fixed
-text for that section. The prompt text lives in prompts/*.txt and is read at run time.
+report-interp: ONE report style per Gemini call, made only when the clinician clicks "Generate report" for that style.
+Gemini receives FACTS (computed here, with plain-language keys), the CONTENT_BANK (reviewed statements from
+report_content.py) and, for the detailed report, up to 3 patch images. It returns JSON with one string per section of
+that style. Every section is checked on its own (validate_section); one retry asks only for the sections that failed,
+with the rule each one broke; any section still failing keeps the fixed text for that section, and the report says why
+(failed the checks, or the AI service timed out / was unavailable). The prompt text lives in prompts/*.txt.
 """
 import json, os, re, time
 from config import (AI_FORBIDDEN_DRUGS, AI_SERVICE_NOTE, CLINICAL_DISPLAY, GEMINI_MIN_CALL_S, GEMINI_TIME_BUDGET_S,
-                    STRONG_INPUT_MIN_POINTS, TEMPLATE_SOURCE, log)
+                    STRONG_INPUT_MIN_POINTS, TEMPLATE_SOURCE, log, AI_NOTE_CHECKS, AI_NOTE_RETRY_BLOCKED, AI_NOTE_SERVICE,
+                    AI_REPORT_SOURCE, GEMINI_FIRST_TIMEOUT_S, GEMINI_RETRY_MIN_LEFT_S, GEMINI_RETRY_TIMEOUT_S)
 from llm import (larger_or_node_positive, _call_gemini, _KEY_RE, _NAME_NUMS_RE, _NUM_RE, _ranked_subtypes, _strip_emoji, conditional_workup,
                  confidence_very_low, discordance, gemini_patch_jpegs, high_risk_features, indeterminate_receptors,
                  nodes_line, overall_confidence, patch_quality, report_facts, size_band_line, TEXT_ONLY_SOURCE_NOTE,
-                 top1_attention_share, weakest_receptor, weakest_receptor_reason)
+                 top1_attention_share, weakest_receptor, weakest_receptor_reason, interpretation_signals,
+                 small_node_negative)
 from report_content import (COMMON_BRCA_TESTING, COMMON_CONFIRMATION, COMMON_FOLLOW_UP, COMMON_LOCAL_TREATMENT, CONDITIONAL_WORKUP,
                             KI67_GENERAL, KI67_ITEM, SUBTYPE_CONTENT, confirmation_for)
 
 PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
 STYLES = ("simple", "detailed")
 # K2: "narrative" added; the "For this patient" work-up lines are rule-generated (pdf_report.workup_patient_lines)
-SECTION_KEYS = ("mdt_summary", "impression", "narrative", "what_was_predicted", "confidence_reasoning",
-                "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement", "patient_risk_features",
-                "patch_description", "discordance_explanation", "management_discussion", "follow_up_plan")
-SUMMARY_VERSIONS = (10, 11)        # 11 = K2 (narrative, no workup_rationale); 10 still readable
+# report-interp: "what_this_means" (one paragraph from computed signals) replaces the narrative, "what was predicted",
+# "image alone versus inputs", "clinical inputs" and "patient-specific features" sections
+SECTION_KEYS = ("mdt_summary", "impression", "what_this_means", "patch_description", "discordance_explanation",
+                "management_discussion", "follow_up_plan")
+SUMMARY_VERSIONS = (12,)           # 12 = report-interp (one style per call; older summaries are not reused)
+WHAT_THIS_MEANS_MAX_PERCENT = 2    # at most 2 percentages in "What this means"
 AI_SOURCE_LINE = ("AI-written from computed facts and the reviewed content bank; not validated for histopathology; "
                   "not a diagnosis")
 FIXED_LINE = "fixed template"
@@ -122,13 +128,16 @@ def build_facts(d, gallery=None):
         # K2: weakest link, attention concentration, the marker to confirm first
         "weakest_receptor": {"marker": weak, "reliability": weak_rel, "why": weakest_receptor_reason(d, weak),
                              "test_auc": f"{weak_auc:.2f}" if weak_auc is not None else "not available"},
-        "top1_attention_share": f"{share:g}%" if share is not None else "not available",
         "confirm_first": (dis.get("prioritise") or "").split(" (")[0] or weak,
         # K2: software measures of the top attention patches (dark / blurred / low tissue)
         # tonight-ready: no measurements (brightness, blur, tissue %) - only plain yes/no quality flags
         "top_patches": [{"rank": x["rank"], "dark": x["dark"], "blurred": x["blurred"], "low_tissue": x["low_tissue"]}
                         for x in pq],
         "tumour_over_20mm_or_node_positive": larger_or_node_positive(d),
+        # report-interp: what "What this means" must cover (computed here; Gemini only phrases them)
+        "interpretation_signals": [{"id": x["id"], "fact": x["detailed"], "plain_wording": x["simple"],
+                                    "words": [list(g) for g in x["words"]]}
+                                   for x in interpretation_signals(d, gallery)],
         "poor_patches": f"{n_poor} of {len(pq)}" if pq else "not available",
         "patches_mostly_poor": len(pq) >= 2 and n_poor >= 2,
     }
@@ -151,6 +160,8 @@ def content_bank(d, facts=None):
         bank["subtype_management"] = list(c.get("management_considerations", [])) + [COMMON_BRCA_TESTING]
         if larger_or_node_positive(d):     # tonight-ready: never for a tumour of 20 mm or less with N0
             bank["options_for_tumour_over_20mm_or_node_positive"] = list(c.get("larger_or_node_positive", []))
+        elif small_node_negative(d):       # report-interp: only for a tumour of 20 mm or less with N0
+            bank["for_tumour_20mm_or_less_and_N0"] = list(c.get("small_node_negative", []))
         bank["subtype_follow_up"] = [x for x in c.get("follow_up", []) if x not in COMMON_FOLLOW_UP]
     return bank
 
@@ -161,17 +172,35 @@ def _style_schema(style):
         props.pop("patch_description", None)
     return {"type": "OBJECT", "properties": props}
 
-RESPONSE_SCHEMA = {"type": "OBJECT", "properties": {s: _style_schema(s) for s in STYLES}}
+def keys_schema(keys):
+    """JSON schema for one style's answer: one string per section key."""
+    # every section is required: without it Gemini sometimes left out whole sections (seen: empty MDT summary and
+    # "What this means" in the detailed report)
+    return {"type": "OBJECT", "properties": {k: {"type": "STRING"} for k in keys}, "required": list(keys)}
 
-def build_prompt(facts, bank, with_images, feedback=""):
+def prompt_facts(facts):
+    """FACTS as Gemini sees them: plain-language keys (no underscores to copy into the text) and no validator words."""
+    def conv(o):
+        if isinstance(o, dict):
+            return {k.replace("_", " "): conv(v) for k, v in o.items() if k not in ("words", "id")}
+        if isinstance(o, list):
+            return [conv(x) for x in o]
+        return o
+    return conv(facts)
+
+def build_prompt(facts, bank, style, with_images, keys, feedback="", accepted=None):
+    """The prompt for ONE report style: system rules + that style's file + FACTS + CONTENT_BANK. `keys` = the sections
+    to write (all for the first request; only the failed ones for the retry, with `feedback` and the `accepted` text)."""
     seen = ("The detailed report comes with up to 3 image patches (H&E), the tiles the model weighted most. You see "
             "these patches only, not the whole slide." if with_images else
-            "No images were sent: write no patch_description.")
-    return (load_prompt("report_system.txt") + "\n\nSTYLE (simple report):\n" + load_prompt("report_style_simple.txt")
-            + "\n\nSTYLE (detailed report):\n" + load_prompt("report_style_detailed.txt")
-            + "\n\n" + seen
-            + "\n\nReturn one JSON object with two keys, \"simple\" and \"detailed\", each holding the sections of that "
-              "report.\n\nFACTS:\n" + json.dumps(facts, indent=1, ensure_ascii=False)
+            "No images were sent: write no patch description.")
+    out = (load_prompt("report_system.txt") + f"\n\nSTYLE ({style} report):\n" + load_prompt(f"report_style_{style}.txt")
+           + "\n\n" + seen
+           + "\n\nReturn one JSON object with exactly these keys (one string each): " + ", ".join(keys) + ".")
+    if accepted:
+        out += ("\n\nALREADY ACCEPTED SECTIONS of this report (do not repeat their wording):\n"
+                + json.dumps(accepted, indent=1, ensure_ascii=False))
+    return (out + "\n\nFACTS:\n" + json.dumps(prompt_facts(facts), indent=1, ensure_ascii=False)
             + "\n\nCONTENT_BANK:\n" + json.dumps(bank, indent=1, ensure_ascii=False) + feedback)
 
 # ── validators ─────────────────────────────────────────────────────────────────
@@ -278,6 +307,28 @@ def high_risk_word_problems(text, facts):
                 break
     return bad
 
+_LITTLE_BENEFIT_RE = re.compile(r"little (?:added )?benefit|adds? little", re.I)
+
+def _word_present(word, text):
+    if word.isupper() or any(ch.isdigit() for ch in word):     # marker names (ER, PR, HER2): exact, case-sensitive
+        return re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", text) is not None
+    return word.lower() in text.lower()
+
+SIGNAL_NAMES = {"indeterminate": "that the subtype is indeterminate", "low_confidence": "the low confidence",
+                "receptor_conflict": "which receptors do not fit the subtype, with their status",
+                "inputs_lifted": "that the clinical inputs (not the image alone) carried much of the result",
+                "image_quality": "the image quality (little tissue, dark or blurred patches)",
+                "all_receptors_low": "that all three receptors have Low reliability",
+                "consistent": "that the receptors fit the subtype"}
+
+def signal_problems(text, facts):
+    """Signals of FACTS["interpretation_signals"] that the "What this means" text does not cover (plain names)."""
+    out = []
+    for sig in facts.get("interpretation_signals", []):
+        if not all(any(_word_present(w, text) for w in group) for group in sig.get("words", [])):
+            out.append(SIGNAL_NAMES.get(sig.get("id"), sig.get("id", "a signal")))
+    return out
+
 def receptor_percentages(text, facts):
     """Receptor probabilities (as in FACTS) written in the text, ignoring numbers that are also other facts."""
     rec = facts.get("receptors", {})
@@ -303,6 +354,9 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     if not facts.get("tumour_over_20mm_or_node_positive") and _OPTIONS_RE.search(text):
         problems.append(("options_not_justified", "option only for a tumour over 20 mm or node-positive disease: "
                          + _OPTIONS_RE.search(text).group(0)))
+    if facts.get("tumour_over_20mm_or_node_positive") and _LITTLE_BENEFIT_RE.search(text):
+        problems.append(("little_benefit_not_justified", "'little benefit' wording is only for a tumour of 20 mm or less "
+                         "with N0"))
     risky = risk_word_problems(text, facts)
     if risky:
         problems.append(("risk_factor", "a tumour of 20 mm or less, or N0, called a risk factor: " + risky[0]))
@@ -338,29 +392,13 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
         problems.append(("repetition", "'should not be relied on' belongs to the impression only"))
     if sentences and not sentences[0] <= count_sentences(text) <= sentences[1]:
         problems.append(("sentences", f"{count_sentences(text)} sentences (needs {sentences[0]} to {sentences[1]})"))
-    if key == "narrative":
-        weak = facts.get("weakest_receptor", {}).get("marker", "")
-        share = facts.get("top1_attention_share", "")
-        first = facts.get("confirm_first", "")
-        c = facts.get("clinical_input_contributions", {})
-        inputs = c.get("towards_predicted_subtype", []) + c.get("away_from_predicted_subtype", [])
-        input_words = {"Histological": "grade", "Lymph": "node", "Tumour": "size", "Age": "age"}
-        need = []
-        if weak and not re.search(rf"(?<![\w-]){re.escape(weak)}(?!\(\+\))(?![\w-])", text):
-            need.append(f"the weakest receptor ({weak})")
-        if share and share != "not available" and share not in text:
-            need.append(f"the top patch attention share ({share})")
-        first_re = re.compile(rf"(?<![\w-]){re.escape(first)}(?!\(\+\))(?![\w-])") if first else None
-        if first and not any(first_re.search(s_) and re.search(r"\bfirst\b", s_, re.I)
-                             for s_ in re.split(r"(?<=[.!?])\s+|\n+", text)):
-            need.append(f"which marker to confirm first ({first})")
-        if inputs and not _has(text, [input_words.get(x.split()[0], x.split()[0]) for x in inputs]):
-            need.append("the strongest clinical inputs")
-        if facts["patient"].get("high_risk_features") and not _has(
-                text, [w for h in facts["patient"]["high_risk_features"] for w in (h.split(" (")[0], h.split()[0])]):
-            need.append("the high-risk features")
-        if need:
-            problems.append(("narrative_content", "missing: " + "; ".join(need)))
+    if key == "what_this_means":           # report-interp: covers the computed signals, at most 2 percentages
+        n_pct = len(re.findall(r"\d+(?:\.\d+)?\s*%", text))
+        if n_pct > WHAT_THIS_MEANS_MAX_PERCENT:
+            problems.append(("too_many_numbers", f"{n_pct} percentages (at most {WHAT_THIS_MEANS_MAX_PERCENT})"))
+        missing = signal_problems(text, facts)
+        if missing:
+            problems.append(("interpretation_content", "missing: " + "; ".join(missing)))
     if key == "follow_up_plan":
         need = [n for n, words in (("pending tests", ("pending", "awaiting", "ihc", "ki-67")),
                                    ("who reviews", ("pathologist",)),
@@ -394,9 +432,9 @@ def validate_section(key, value, facts, bank, limit, subtype, sentences=None):
     return problems
 
 def expected_keys(style, facts, with_images):
-    keys = [k for k in style_limits(style)]
-    if not (facts["very_low_confidence"] or facts["discordant"]):
-        keys = [k for k in keys if k != "discordance_explanation"]
+    # report-interp: no AI "why the result is uncertain" section: "What this means" covers it, and the fixed
+    # discordance box lists the reasons
+    keys = [k for k in style_limits(style) if k != "discordance_explanation"]
     if not with_images or style == "simple":
         keys = [k for k in keys if k != "patch_description"]
     return keys
@@ -429,120 +467,201 @@ def _parse_json(text):
     except ValueError:
         return None
 
-# ── generation ─────────────────────────────────────────────────────────────────
-def generate_ai_report(d, gallery=None):
-    """(summary_json, source, error). summary_json holds, per style, the accepted AI sections and the rejected ones;
-    source is 'Gemini API (model)' or TEMPLATE_SOURCE when no AI text could be used at all (all sections fixed)."""
+# ── generation (report-interp: one style per call, on demand) ─────────────────────────────────────────────────
+def _service_reason(err):
+    """'timed out' or 'was unavailable', from the last error of a failed request."""
+    e = str(err or "")
+    return "timed out" if re.search(r"504|deadline|timeout|timed out|time budget", e, re.I) else "was unavailable"
+
+def _log_rejections(style, call_no, failed):
+    """Server log, names only (never the text): which rule rejected which section in this request."""
+    if failed:
+        log.info("AI report %s request %d rejected sections: %s", style, call_no,
+                 "; ".join(f"{k}[{','.join(sorted({kind for kind, _ in v}))}]" for k, v in failed.items()))
+        counts = {}
+        for v in failed.values():
+            for kind in {kind for kind, _ in v}:
+                counts[kind] = counts.get(kind, 0) + 1
+        log.info("AI report %s request %d rejections per rule (sections): %s", style, call_no, dict(sorted(counts.items())))
+    else:
+        log.info("AI report %s request %d: every section passed the checks", style, call_no)
+
+def _feedback(failed):
+    """Retry instructions: for each failed section, the rule it broke and what was wrong (no report text)."""
+    lines = [f"- {k}: " + "; ".join(f"{kind} ({detail})" for kind, detail in v) for k, v in failed.items()]
+    return ("\n\nYOUR PREVIOUS ANSWER FAILED THE CHECKS for these sections. Rewrite ONLY these sections and follow every "
+            "rule; do not reuse any run of 8 or more words from the already accepted sections:\n" + "\n".join(lines))
+
+def generate_style_report(d, style, gallery=None):
+    """ONE Gemini request for ONE report style (simple or detailed), plus at most one retry that asks only for the
+    sections that failed a check. Returns the style result dict (see merge_style_result): accepted sections, the
+    sections that keep the fixed text and why ('checks' or 'service'), the service reason and the source."""
+    t_start = time.perf_counter()
     facts = build_facts(d, gallery)
     bank = content_bank(d, facts)
-    images = gemini_patch_jpegs(gallery)
+    images = gemini_patch_jpegs(gallery) if style == "detailed" else []
     use_images = bool(images)
-    limits = {s: style_limits(s) for s in STYLES}
-    sentences = {s: style_sentences(s) for s in STYLES}
-    accepted = {s: {} for s in STYLES}
-    failed = {s: {} for s in STYLES}
-    feedback, model, err, retries = "", None, None, 0
-    deadline = time.monotonic() + GEMINI_TIME_BUDGET_S       # one time budget for every Gemini call of this report
-    service_failed = False                                     # True: some fixed text is there because the service failed
-    for attempt in range(2):
-        if attempt and deadline - time.monotonic() < GEMINI_MIN_CALL_S:
-            log.warning("AI report: no time left for the retry (%ds budget); fixed text kept", GEMINI_TIME_BUDGET_S)
-            service_failed, err = True, "time budget exceeded"
-            break
-        text, model_used, err = _call_gemini(build_prompt(facts, bank, use_images, feedback),
-                                             images if use_images else None, response_schema=RESPONSE_SCHEMA,
-                                             deadline=deadline)
-        if not text and use_images and err not in (None, "GEMINI_API_KEY not set", "time budget exceeded"):
-            log.warning("AI report call with %d patch images failed (%s); retrying once without images", len(images), err)
-            use_images = False
-            text, model_used, err = _call_gemini(build_prompt(facts, bank, False, feedback), None,
-                                                 response_schema=RESPONSE_SCHEMA, deadline=deadline)
-        if not text:
-            service_failed = err != "GEMINI_API_KEY not set"
-            break
-        model = model_used or model
+    limits, sentences = style_limits(style), style_sentences(style)
+    keys = expected_keys(style, facts, use_images)
+    accepted, failed, reasons = {}, {}, {}
+    deadline = time.monotonic() + GEMINI_TIME_BUDGET_S      # this style's own budget
+    model, err, service_reason, retry_blocked, calls = None, None, None, None, 0
+
+    def check(obj, want):
+        before = set(accepted)
+        for k in want:
+            probs = validate_section(k, obj.get(k), facts, bank, limits.get(k), d["subtype"], sentences.get(k))
+            if probs:
+                failed[k] = probs
+            else:
+                accepted[k] = _strip_emoji(obj[k]).strip()
+                failed.pop(k, None)
+        for k, other in repeated_sections(accepted).items():       # no repetition between sections
+            drop = other if (k in before and other not in before) else k    # never drop a section accepted earlier
+            if drop in accepted:
+                keep = other if drop == k else k
+                same = sorted(_word_runs(accepted[drop]) & _word_runs(accepted[keep]))
+                accepted.pop(drop)
+                failed[drop] = [("repetition", f"repeats {REPEAT_WORDS}+ words of the {keep} section"
+                                 + (f" ('{same[0]}'); say it in other words or leave it to that section" if same else ""))]
+
+    # request 1: every section of this style
+    calls += 1
+    text, model_used, err = _call_gemini(build_prompt(facts, bank, style, use_images, keys),
+                                         images if use_images else None, response_schema=keys_schema(keys),
+                                         deadline=deadline, timeout_s=GEMINI_FIRST_TIMEOUT_S)
+    if not text and use_images and err not in (None, "GEMINI_API_KEY not set") and \
+            deadline - time.monotonic() >= GEMINI_RETRY_MIN_LEFT_S:
+        log.warning("AI report %s: request with %d patch images failed (%s); trying once without images", style,
+                    len(images), err)
+        use_images = False
+        keys = expected_keys(style, facts, False)
+        calls += 1
+        text, model_used, err = _call_gemini(build_prompt(facts, bank, style, False, keys), None,
+                                             response_schema=keys_schema(keys), deadline=deadline,
+                                             timeout_s=GEMINI_RETRY_TIMEOUT_S, min_left_s=GEMINI_RETRY_MIN_LEFT_S)
+    if not text:
+        service_reason = _service_reason(err)
+        reasons = {k: "service" for k in keys}
+        log.warning("AI report %s: no AI text (the AI service %s: %s); fixed text for every section", style,
+                    service_reason, err)
+    else:
+        model = model_used
         obj = _parse_json(_strip_emoji(text)) or {}
         if not obj:
-            failed = {s: {k: [("format", "not valid JSON")] for k in expected_keys(s, facts, use_images)} for s in STYLES}
-        for s in STYLES:
-            got = obj.get(s) if isinstance(obj.get(s), dict) else {}
-            for k in expected_keys(s, facts, use_images):
-                if k in accepted[s]:
-                    continue                                    # keep the first valid version of a section
-                probs = validate_section(k, got.get(k), facts, bank, limits[s].get(k), d["subtype"],
-                                         sentences[s].get(k))
-                if probs:
-                    failed[s][k] = probs
+            failed.update({k: [("format", "not valid JSON")] for k in keys})
+        else:
+            check(obj, keys)
+        _log_rejections(style, 1, failed)
+        # retry: only the failed sections (the patch images are sent again only if the patch description failed)
+        retry_keys = [k for k in keys if k in failed]
+        if retry_keys:
+            left = deadline - time.monotonic()
+            if left < GEMINI_RETRY_MIN_LEFT_S:
+                retry_blocked = "timed out"
+                log.warning("AI report %s: no retry (%.0f s left, %d s needed); fixed text kept", style, left,
+                            GEMINI_RETRY_MIN_LEFT_S)
+            else:
+                calls += 1
+                fb = _feedback({k: failed[k] for k in retry_keys})
+                again = use_images and "patch_description" in retry_keys
+                text2, model2, err2 = _call_gemini(
+                    build_prompt(facts, bank, style, again, retry_keys, fb, accepted), images if again else None,
+                    response_schema=keys_schema(retry_keys), deadline=deadline,
+                    timeout_s=GEMINI_RETRY_TIMEOUT_S, min_left_s=GEMINI_RETRY_MIN_LEFT_S)
+                if text2:
+                    model = model2 or model
+                    obj2 = _parse_json(_strip_emoji(text2)) or {}
+                    if obj2:
+                        check(obj2, retry_keys)
+                    _log_rejections(style, 2, {k: v for k, v in failed.items() if k in retry_keys})
                 else:
-                    accepted[s][k] = _strip_emoji(got[k]).strip()
-                    failed[s].pop(k, None)
-            for k, other in repeated_sections(accepted[s]).items():     # K2: no repetition between sections
-                accepted[s].pop(k)
-                failed[s][k] = [("repetition", f"repeats {REPEAT_WORDS}+ words of another section")]
-        # a rejected patch description alone does not trigger the retry: the report then prints a fixed plain sentence
-        if not any(k != "patch_description" for s in STYLES for k in failed[s]):
-            break
-        if attempt == 0:
-            retries += 1
-            # task 6: which rules reject the first answer (rule names and counts only; never the text)
-            first_counts = {}
-            for s in STYLES:
-                for p in failed[s].values():
-                    for kind in {kind for kind, _ in p}:
-                        first_counts[kind] = first_counts.get(kind, 0) + 1
-            log.info("AI report first-call rejections per rule (sections): %s", dict(sorted(first_counts.items())))
-            kinds = sorted({kind for s in STYLES for p in failed[s].values() for kind, _ in p})
-            feedback = ("\n\nYour previous answer broke these rules (" + ", ".join(kinds) + ") in these sections: "
-                        + "; ".join(f"{s}.{k}" for s in STYLES for k in failed[s]) + ". Write the whole answer again "
-                        "and follow every rule.")
-            log.warning("AI report sections rejected (%s); retrying once", ", ".join(kinds))
-    if not any(accepted[s] for s in STYLES):
-        log.error("AI report: no AI section usable (last error: %s); fixed text used for every section", err)
-        return None, TEMPLATE_SOURCE, err or "all sections rejected"
-    rejected = {s: sorted(failed[s]) for s in STYLES}
-    if any(rejected.values()):
-        log.warning("AI report: fixed text kept for %s", {s: v for s, v in rejected.items() if v})
-    source = f"Gemini API ({model})" if use_images else f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})"
-    summary = {"version": 11, "source": source, "retries": retries, "simple": accepted["simple"],
-               "detailed": accepted["detailed"], "rejected": rejected,
-               "service_note": bool(service_failed and any(rejected.values())),
-               "violations": {s: {k: [kind for kind, _ in v] for k, v in failed[s].items()} for s in STYLES}}
-    return json.dumps(summary, ensure_ascii=False), source, None
+                    retry_blocked = _service_reason(err2)
+                    err = err2
+                    log.warning("AI report %s: the retry failed (the AI service %s: %s); fixed text kept", style,
+                                retry_blocked, err2)
+        reasons = {k: "checks" for k in failed}
+    rejected = sorted(reasons)
+    log.info("AI report %s result: %d AI sections, fixed text for %s (requests=%d, %.1f s)", style, len(accepted),
+             {k: reasons[k] for k in rejected} or "none", calls, time.perf_counter() - t_start)
+    source = (f"Gemini API ({model})" if use_images or style == "simple" else
+              f"Gemini API ({model}, {TEXT_ONLY_SOURCE_NOTE})") if accepted else TEMPLATE_SOURCE
+    return {"style": style, "sections": accepted, "rejected": rejected, "reasons": reasons,
+            "violations": {k: [kind for kind, _ in v] for k, v in failed.items()},
+            "service_reason": service_reason, "retry_blocked": retry_blocked, "source": source,
+            "requests": calls, "error": err if not accepted else None}
 
-SECTION_NAMES = {"mdt_summary": "MDT summary", "impression": "provisional impression", "narrative": "narrative",
-                 "what_was_predicted": "what was predicted", "confidence_reasoning": "how sure the model is",
-                 "image_vs_clinical": "image alone versus inputs", "clinical_inputs": "clinical inputs",
-                 "receptor_subtype_agreement": "receptor agreement", "patient_risk_features": "patient-specific features",
-                 "patch_description": "patch description", "discordance_explanation": "why the result is uncertain",
-                 "management_discussion": "management", "follow_up_plan": "follow-up"}
+def merge_style_result(summary, result):
+    """The stored AI report (JSON, version 12) with this style's result put in, the other style left as it was."""
+    blob = parse_ai_summary(summary, AI_REPORT_SOURCE) or {"version": 12, "generated": [], "rejected": {}, "info": {}}
+    s = result["style"]
+    blob[s] = result["sections"]
+    blob.setdefault("rejected", {})[s] = result["rejected"]
+    blob.setdefault("info", {})[s] = {k: result[k] for k in ("reasons", "violations", "service_reason", "retry_blocked",
+                                                             "source", "requests")}
+    blob["generated"] = sorted(set(blob.get("generated", [])) | {s})
+    blob["version"] = 12
+    return json.dumps(blob, ensure_ascii=False)
+
+def generate_ai_report(d, gallery=None, styles=STYLES):
+    """Both styles, one request each (used by qa/eval_ai_report.py): (summary_json, AI_REPORT_SOURCE, error)."""
+    summary, err = None, None
+    for s in styles:
+        r = generate_style_report(d, s, gallery)
+        summary = merge_style_result(summary, r)
+        err = err or r.get("error")
+    return summary, AI_REPORT_SOURCE, err
+
+SECTION_NAMES = {"mdt_summary": "MDT summary", "impression": "provisional impression",
+                 "what_this_means": "what this means", "confidence_reasoning": "how sure the model is",
+                 "receptor_subtype_agreement": "receptor agreement", "patch_description": "patch description",
+                 "discordance_explanation": "why the result is uncertain", "management_discussion": "management",
+                 "follow_up_plan": "follow-up"}
+
+def style_state(ai, style):
+    """'idle' (not generated yet), 'done' (at least one AI section) or 'fixed' (generated, but every section uses the
+    fixed text)."""
+    if not ai or style not in ai.get("generated", []):
+        return "idle"
+    return "done" if ai.get(style) else "fixed"
 
 def service_note_text(ai, style):
-    """The AI_SERVICE_NOTE line naming the sections of this report style that fell back to fixed text, or None when
-    none did. `ai` = parse_ai_summary(...) or None (the whole report uses fixed text). Call it only when the note is
-    needed (service_note_needed)."""
-    if not ai:
-        return AI_SERVICE_NOTE.rstrip(".") + ": all AI-written sections."
-    names = [SECTION_NAMES.get(k, k.replace("_", " ")) for k in (ai.get("rejected") or {}).get(style, [])]
-    return AI_SERVICE_NOTE.rstrip(".") + ": " + ", ".join(names) + "." if names else None
+    """The fallback note for one report style, with the true reason, or None when no section of it fell back:
+    'did not pass the automatic checks' and/or 'the AI service timed out / was unavailable', naming the sections."""
+    if style_state(ai, style) == "idle":
+        return None
+    info = (ai.get("info") or {}).get(style, {})
+    reasons = info.get("reasons") or {}
+    order = lambda k: SECTION_KEYS.index(k) if k in SECTION_KEYS else len(SECTION_KEYS)
+    names = lambda ks: ", ".join(SECTION_NAMES.get(k, k.replace("_", " ")) for k in sorted(ks, key=order))
+    out = []
+    service = [k for k in (ai.get("rejected") or {}).get(style, []) if reasons.get(k) == "service"]
+    checks = [k for k in (ai.get("rejected") or {}).get(style, []) if reasons.get(k) != "service"]
+    if service:
+        out.append(AI_NOTE_SERVICE.format(sections="every AI-written section" if not ai.get(style) else names(service),
+                                          reason=info.get("service_reason") or "was unavailable"))
+    if checks:
+        out.append(AI_NOTE_CHECKS.format(sections=names(checks)))
+        if info.get("retry_blocked"):
+            out.append(AI_NOTE_RETRY_BLOCKED.format(reason=info["retry_blocked"]))
+    return " ".join(out) or None
 
 def service_note_needed(summary, source, err=None):
-    """True when the report must show AI_SERVICE_NOTE: some or all sections use fixed text because the AI service
-    failed or the time budget ran out (not when the key is missing and not when the text only broke a rule)."""
-    if source == TEMPLATE_SOURCE:
-        return bool(err) and err not in ("GEMINI_API_KEY not set", "all sections rejected")
-    return bool((parse_ai_summary(summary, source) or {}).get("service_note"))
+    """Kept for old callers: True when either report style has a fallback note."""
+    ai = parse_ai_summary(summary, source)
+    return any(service_note_text(ai, s) for s in STYLES)
 
 def parse_ai_summary(summary, source):
-    """The stored AI report dict, or None (fixed text everywhere) for the template source or old summaries."""
+    """The stored AI report dict (version 12), or None (nothing generated yet; older summaries are not reused)."""
     if not summary or source == TEMPLATE_SOURCE:
         return None
     obj = _parse_json(summary)
     return obj if obj and obj.get("version") in SUMMARY_VERSIONS else None
 
 def ai_section(ai, style, key):
-    """(text, status) for one section: status 'ai' (accepted AI text), 'rejected' (AI text was rejected; use the
-    fixed text) or None (no AI report: fixed text)."""
-    if not ai:
+    """(text, status) for one section: status 'ai' (accepted AI text), 'rejected' (fell back; use the fixed text) or
+    None (this style was not generated: fixed text)."""
+    if style_state(ai, style) == "idle":
         return None, None
     if key in (ai.get(style) or {}):
         return ai[style][key], "ai"

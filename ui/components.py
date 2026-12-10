@@ -145,7 +145,7 @@ def case_flags(data):
     low-tissue flag (5 to TILE_MIN_TILES-1 tissue tiles), so it is counted in "Flags to review"."""
     flags = clinical_consistency_flags(data["subtype"], data.get("surrogate"), data.get("ki67"),
                                        data.get("hist_grade"), data.get("er_c"), data.get("pr_c"),
-                                       data.get("subtype_probs"))
+                                       data.get("subtype_probs"), er=data.get("er"), pr=data.get("pr"))
     if data.get("low_tissue"):
         flags = flags + [LOW_TISSUE_WARNING]
     cov = coverage_flag(data.get("density"))     # report-fixes: optional low-coverage quality flag
@@ -215,7 +215,7 @@ def simple_report_sections(data):
     summary = [f"Predicted subtype: {facts['predicted_subtype']}; runner-up {facts['runner_up_subtype']}.",
                *[f"{m}: {r['result']} {receptor_probability_label(data[m.lower()], data.get(m.lower() + '_c'))}, "
                  f"reliability {r['reliability']}." for m, r in rp.items()],
-               RELIABILITY_EXPLAINER, conf_line]
+               RELIABILITY_EXPLAINER, conf_line, confidence_vs_accuracy_sentence()]
     content = SUBTYPE_CONTENT.get(data["subtype"], {})
     sections = [("Report status", [REPORT_STATUS.replace("Report status: ", "")]),
                 (PROVISIONAL_LABEL, provisional_impression(data)),
@@ -223,14 +223,11 @@ def simple_report_sections(data):
     flags = _report_flags(data)
     if flags:
         sections.append(("Flags to review", flags))
-    patient = [x for x in (size_band_line(data.get("tumour_size")), nodes_line(data.get("lymph_nodes"))) if x]
-    hr = high_risk_features(data)
-    if hr:
-        patient.append("High-risk features present: " + "; ".join(hr) + ".")
+    # report-interp: the same Interpretation blocks as the simple PDF (fixed text: no AI report here)
+    from pdf_report import interpretation_blocks
     sections += [
-        ("Interpretation", [f"{lbl}: {txt}" + (f" {confidence_vs_accuracy_sentence()}" if lbl == "How sure the model is"
-                                                else "")
-                            for lbl, txt in parse_interpretation(template_interpretation(facts))] + patient),
+        ("Interpretation", [f"{t}: {' '.join(c) if k == 'bullets' else c}"
+                            for t, k, c in interpretation_blocks(data, None, "simple")]),
     ]
     dis = discordance(data)
     if dis:

@@ -12,16 +12,20 @@ from llm import (
     overall_confidence, OVERALL_CONFIDENCE_RULE, parse_interpretation, PROBABILITY_NOTE, provisional_impression,
     PROVISIONAL_LABEL, RELIABILITY_EXPLAINER, RELIABILITY_RULE, report_facts, size_band_line, template_interpretation,
     TEXT_ONLY_SOURCE_NOTE, validation_note, confidence_vs_accuracy_sentence, CAUSATION_SENTENCE,
-    larger_or_node_positive, larger_or_node_positive_lead, patch_quality
+    larger_or_node_positive, larger_or_node_positive_lead, patch_quality, small_node_negative, what_this_means_fixed
 )
 from llm import (confidence_very_low, coverage_flag, receptor_probability_label, TABLE_PROBABILITY_NOTE,
                  WITHHELD_DESCRIPTION, WITHHELD_MANAGEMENT, withhold_subtype_specific)
 from llm import patch_quality_flag, size_band, subtype_class_metrics
 from report_content import COMMON_BRCA_TESTING, COMMON_LOCAL_TREATMENT, SUBTYPE_CONTENT
 from ai_report import AI_SOURCE_LINE, ai_section, FIXED_LINE, parse_ai_summary, REJECTED_LINE, service_note_text
-# Interpretation lines (fixed template order) and the AI sections that replace them
-INTERP_KEYS = ("what_was_predicted", "confidence_reasoning", "image_vs_clinical", "clinical_inputs", "receptor_subtype_agreement")
-INTERP_GROUP = ("narrative",) + INTERP_KEYS + ("patch_description", "patient_risk_features", "discordance_explanation")
+# report-interp: the Interpretation is "What this means" (one paragraph from computed signals), the subtype in clinical
+# terms, how sure the model is and the receptor agreement (+ the patch description in the detailed report). The old
+# "What was predicted", "Image alone versus ...", "Clinical inputs ..." and "Patient-specific features" are gone.
+INTERP_KEYS = ()   # "How sure the model is" and the receptor agreement repeated the summary box and the paragraph
+INTERP_GROUP = ("what_this_means",) + INTERP_KEYS + ("patch_description", "discordance_explanation")
+WHAT_THIS_MEANS_LABEL = "What this means"
+RAW_PROBABILITY_SENTENCE = "Probabilities are raw model outputs, not the chance the prediction is correct."
 
 def management_items(d):
     """Management lines for the MDT. If the AI result cannot be relied on (very low confidence, or a discordance
@@ -31,10 +35,36 @@ def management_items(d):
     c = SUBTYPE_CONTENT.get(d["subtype"], {})
     items = list(COMMON_LOCAL_TREATMENT) + list(c.get("management_considerations", [])) + [COMMON_BRCA_TESTING]
     extra = c.get("larger_or_node_positive", [])
+    small = c.get("small_node_negative", [])
     if extra and larger_or_node_positive(d):    # tonight-ready: never for a tumour of 20 mm or less with N0
         lead = larger_or_node_positive_lead(d)
         items += [f"{lead}: {extra[0][0].lower()}{extra[0][1:]}"] + list(extra[1:])
+    elif small and small_node_negative(d):      # report-interp: only for 20 mm or less with N0, never with the above
+        items += [f"With a tumour of 20 mm or less and N0 (as entered): {small[0][0].lower()}{small[0][1:]}"]
     return items
+
+def interpretation_blocks(d, ai, style):
+    """[(title, kind, content)] of the Interpretation for one report style: kind 'para' (text) or 'bullets' (list).
+    AI text where this style was generated and the section passed the checks, otherwise the fixed text (same order
+    in the PDF and the on-screen preview)."""
+    out = []
+    text, _ = ai_section(ai, style, "what_this_means")
+    out.append((WHAT_THIS_MEANS_LABEL, "para", text or what_this_means_fixed(d, style)))
+    typical = SUBTYPE_CONTENT.get(d["subtype"], {}).get("typical_features", [])
+    if typical:
+        title = f"{d['subtype']} in clinical terms"
+        out.append((title, "para", WITHHELD_DESCRIPTION) if confidence_very_low(d) else
+                   (title, "bullets", typical if style == "detailed" else typical[:2]))
+    if style == "detailed":
+        text, _ = ai_section(ai, style, "patch_description")
+        patch = text or patch_plain_sentence(d.get("gallery"))     # no measurements in the report
+        if patch:
+            out.append(("Patch description", "para", patch))
+    if discordance(d):
+        text, _ = ai_section(ai, style, "discordance_explanation")
+        if text:                                  # AI explanation above the fixed box
+            out.append((WHY_UNCERTAIN_LABEL, "para", text))
+    return out
 
 PATCH_PLAIN_CLEAR = "The top patches look clear and contain tissue; they show where the model looked, not a diagnosis."
 PATCH_PLAIN_POOR = ("Most top patches are dark, blurred or low in tissue, so the highlighted areas may reflect image "
@@ -313,84 +343,39 @@ class _ReportPDF:
                 row.cell(receptor_probability_label(d[key], p))     # e.g. "94.1% (negative)"
                 row.cell(marker_reliability(key.upper(), p))
         pdf.ln(1)
-        self.para(RELIABILITY_EXPLAINER, size=self._sizes()[0], h=self._sizes()[1])   # normal body size
+        self.para(RELIABILITY_EXPLAINER + " " + RAW_PROBABILITY_SENTENCE, size=self._sizes()[0],
+                  h=self._sizes()[1])   # normal body size
         pdf.ln(1)
         _, line = overall_confidence(d["subtype"], d.get("conf"), d.get("subtype_probs"))
         self.para(line, size=9.5, style="B", h=5)
+        self.para(confidence_vs_accuracy_sentence(), size=self._sizes()[0], h=self._sizes()[1])   # report-interp
         if flags:
             pdf.ln(1)
             self.callout("Flags to review", flags)
 
     # ── 4. Interpretation ──
     def interpretation(self, items, source, d):
+        """`items` / `source` are accepted for old callers; the content comes from interpretation_blocks."""
         self.heading("Interpretation", space=40)
-        note = service_note_text(self.ai_report, self.style) if d.get("service_note") else None
-        if note:                                  # only when a fallback was used, naming the sections that fell back
+        note = service_note_text(self.ai_report, self.style)
+        if note:                                  # only when a fallback was used: the true reason and the sections
             self.para(note, size=self._sizes()[0], style="B", h=4.4, color=(140, 85, 0))
-        self.banner(INTERP_GROUP)
         self.pdf.ln(0.5)
         size, h = self._sizes()
-        narrative, _ = self.ai("narrative")
-        if narrative:                             # AI only (K2)
+        for title, kind, content in interpretation_blocks(d, self.ai_report, self.style):
             self.room(14)
-            self.para("Narrative", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-            self.para(narrative, size=size, h=h)
-            self.pdf.ln(0.5 if self.compact else 0.8)
-        typical = SUBTYPE_CONTENT.get(d["subtype"], {}).get("typical_features", [])
-        if typical:
-            self.room(12)
-            self.para(f"{d['subtype']} in clinical terms", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-            if confidence_very_low(d):          # report-fixes: no subtype description for an indeterminate result
-                self.para(WITHHELD_DESCRIPTION, size=size, h=h)
+            self.para(title, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
+            if kind == "bullets":
+                self.bullets(content, size=size, h=h)
             else:
-                self.bullets(typical if not self.compact else typical[:2], size=size, h=h)
-            self.mark(None)
+                self.para(content, size=size, h=h)
             self.pdf.ln(0.5 if self.compact else 0.8)
-        for (label, body), key in zip(items, INTERP_KEYS):
-            text, status = self.ai(key)
-            if text and key == "clinical_inputs":
-                text = with_causation(text)
-            if key == "confidence_reasoning":     # tonight-ready: confidence is not accuracy
-                text = f"{(text or body).rstrip()} {confidence_vs_accuracy_sentence()}"
-            self.room(12)
-            self.para(label, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-            self.para(text or body, size=size, h=h)
-            self.mark(status)
-            self.pdf.ln(0.5 if self.compact else 0.8)
-        if self.style == "detailed":
-            patch, pstatus = self.ai("patch_description")
-            patch = patch or patch_plain_sentence(d.get("gallery"))   # no measurements in the report
-            if patch:
-                self.room(12)
-                self.para("Patch description", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-                self.para(patch, size=size, h=h)
-                self.mark(pstatus)
-                self.pdf.ln(0.8)
-        # Patient-specific features: AI text, or the rules computed by the software
-        text, status = self.ai("patient_risk_features")
-        self.room(12)
-        self.para("Patient-specific features", size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-        if text:
-            self.para(text, size=size, h=h)
-        else:
-            lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
-            hr = high_risk_features(d)
-            if hr:
-                lines.append("High-risk features present: " + "; ".join(hr) + ".")
-            self.bullets(lines, size=size, h=h)
-        self.mark(status)
         dis = discordance(d)
         if dis:
-            text, status = self.ai("discordance_explanation")
-            if text:                              # AI explanation above the fixed box
-                self.pdf.ln(0.5)
-                self.room(12)
-                self.para(WHY_UNCERTAIN_LABEL, size=size, style="B", h=h + 0.2, color=PDF_NAVY)
-                self.para(text, size=size, h=h)
-            self.pdf.ln(1)
-            self.callout("Discordance / uncertainty", dis["reasons"] + [dis["text"]],
+            self.pdf.ln(0.5)
+            shown = set(_report_flags(d))         # report-interp: a reason already in "Flags to review" is not repeated
+            self.callout("Discordance / uncertainty", [r for r in dis["reasons"] if r not in shown] + [dis["text"]],
                          fill=(253, 232, 232), edge=(198, 40, 40), ink=(150, 20, 20))
-            self.mark(None)
 
     # ── 5. Recommended confirmation and work-up (checklist) ──
     def workup(self, d):
@@ -511,7 +496,7 @@ class _ReportPDF:
                     row.cell(_latin1(str(c)))
         self.pdf.ln(1)
         self.para(f"Image alone (all {N_CLIN_WORD} clinical features at the training average): {sc['reference']:.1f}% "
-                  f"{d['subtype']}. With this patient's inputs: {sc['full']:.1f}%.", size=9)
+                  f"{d['subtype']}. With this patient's inputs: {sc['full']:.1f}%. {CAUSATION_SENTENCE}", size=9)
 
     # ── 8d. Model performance and limitations (results/about_numbers.json only; detailed only) ──
     def performance(self, compact=False, subtype=None):
@@ -590,39 +575,25 @@ def interpretation_items(d, summary=None, summary_source=None):
     return fixed, (summary_source if ai else "fixed template (AI text not used)")
 
 def narrative_sections(d, summary, summary_source, style):
-    """[(title, text, marker)] for the on-screen preview: the same narrative text the PDF of `style` prints (AI or
-    fixed) with the same source marker ('' when there is no AI report)."""
+    """[(title, text, marker)] for the on-screen preview: the same text the PDF of `style` prints (AI where accepted,
+    otherwise the fixed text). Bulleted blocks are joined into one line."""
     ai = parse_ai_summary(summary, summary_source)
-    mark = lambda status: ({"ai": AI_SOURCE_LINE, "rejected": REJECTED_LINE}.get(status, FIXED_LINE) if ai else "")
     out = []
-    def add(title, key, fixed):
-        text, status = ai_section(ai, style, key)
-        if text or fixed:
-            out.append((title, text or fixed, mark(status)))
-    add(PROVISIONAL_LABEL, "impression", " ".join(provisional_impression(d)))
-    add("MDT summary", "mdt_summary", "")
-    add("Narrative", "narrative", "")
-    for (label, body), key in zip(parse_interpretation(template_interpretation(report_facts(d))), INTERP_KEYS):
-        text, status = ai_section(ai, style, key)
-        if text and key == "clinical_inputs":
-            text = with_causation(text)
-        if key == "confidence_reasoning":
-            text = f"{(text or body).rstrip()} {confidence_vs_accuracy_sentence()}"
-        out.append((label, text or body, mark(status)))
-    if style == "detailed":
-        add("Patch description", "patch_description", patch_plain_sentence(d.get("gallery")) or "")
-    lines = [x for x in (size_band_line(d.get("tumour_size")), nodes_line(d.get("lymph_nodes"))) if x]
-    hr = high_risk_features(d)
-    if hr:
-        lines.append("High-risk features present: " + "; ".join(hr) + ".")
-    add("Patient-specific features", "patient_risk_features", " ".join(lines))
+    imp, _ = ai_section(ai, style, "impression")
+    out.append((PROVISIONAL_LABEL, imp or " ".join(provisional_impression(d)), ""))
+    mdt, _ = ai_section(ai, style, "mdt_summary")
+    if mdt:
+        out.append(("MDT summary", mdt, ""))
+    for title, kind, content in interpretation_blocks(d, ai, style):
+        out.append((title, " ".join(content) if kind == "bullets" else content, ""))
     if discordance(d):
-        add(WHY_UNCERTAIN_LABEL, "discordance_explanation", discordance(d)["text"])
+        out.append(("Discordance / uncertainty", " ".join(discordance(d)["reasons"] + [discordance(d)["text"]]), ""))
     if style == "detailed":
-        out.append(("For this patient (work-up)", " ".join(f"{i}: {t}" for i, t in workup_patient_lines(d)),
-                    FIXED_LINE if ai else ""))
-    add("Management considerations for the MDT", "management_discussion", " ".join(management_items(d)))
-    add("Follow-up", "follow_up_plan", " ".join(SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])))
+        out.append(("For this patient (work-up)", " ".join(f"{i}: {t}" for i, t in workup_patient_lines(d)), ""))
+    text, _ = ai_section(ai, style, "management_discussion")
+    out.append(("Management considerations for the MDT", text or " ".join(management_items(d)), ""))
+    text, _ = ai_section(ai, style, "follow_up_plan")
+    out.append(("Follow-up", text or " ".join(SUBTYPE_CONTENT.get(d["subtype"], {}).get("follow_up", [])), ""))
     return out
 
 def ai_disclaimer(items, source):
@@ -636,7 +607,7 @@ def interpretation_basis(items, source):
 def _report_flags(d):
     flags = clinical_consistency_flags(d["subtype"], receptor_surrogate_subtype(d["er"], d["pr"], d["her2"], d.get("ki67")),
                                        d.get("ki67"), d.get("hist_grade"), d.get("er_c"), d.get("pr_c"),
-                                       d.get("subtype_probs"))
+                                       d.get("subtype_probs"), er=d.get("er"), pr=d.get("pr"))
     cov = coverage_flag(d.get("density"))       # report-fixes: optional low-coverage quality flag
     pq = patch_quality_flag(d.get("gallery"))   # K2: top attention patches dark, blurred or low in tissue
     return (flags + ([LOW_TISSUE_WARNING] if d.get("low_tissue") else []) + ([cov] if cov else [])
@@ -669,8 +640,7 @@ def create_pdf_report(case_id, er, pr, her2, subtype, confidence, density,
     r.patches(d)
     r.checklist(d)
     r.contributions(d)
-    r.performance(subtype=d["subtype"])
-    r.signoff(clinician)                                                  # 9
+    r.signoff(clinician)                     # 11 (report-interp: "Model performance and limitations" removed)
     return r.output()
 
 def create_simple_report(d, clinician):
@@ -687,8 +657,8 @@ def create_simple_report(d, clinician):
     r.workup(d)
     r.management(d)
     r.follow_up(d)
-    r.signoff(clinician, "Heatmaps, the pathologist review checklist, the input contributions and the model "
-                         "performance are in the detailed report.")
+    r.signoff(clinician, "Heatmaps, the pathologist review checklist and the input contributions are in the "
+                         "detailed report.")
     return r.output()
 
 def _pdf_jpeg(arr, width_mm, dpi=150, quality=80):

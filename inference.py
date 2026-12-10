@@ -104,6 +104,9 @@ def compute_input_contributions(model, feats, res):
             p = probs[task][:, idx]
             out[task] = {"class": label, "full": 100 * float(p[full]), "reference": 100 * float(p[0]),
                          "contrib": clinical_contributions(model, patient_embedding, clin, idx, task, probs)}
+            if task == "subtype":   # report-interp: every subtype from the image alone (all inputs at the average)
+                out[task]["reference_all"] = {SUBTYPE_LABELS[i]: 100 * float(probs[task][0, i])
+                                              for i in range(probs[task].shape[1])}
         # Sanity check: the full coalition must reproduce the real model output
         if abs(out["subtype"]["full"] - res["conf"]) > 0.05:
             raise ValueError(f"full-coalition probability {out['subtype']['full']:.2f} != {res['conf']}")

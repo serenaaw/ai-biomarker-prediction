@@ -1,28 +1,20 @@
 STYLE: detailed report.
-Write 3 to 6 sentences per section, specific to this patient, with no repetition between sections.
+Write 2 to 5 sentences per section, specific to this patient, with no repetition between sections.
 mdt_summary: 3 to 5 short lines (one per line) for the top of the report: the provisional AI-assisted
 impression, how sure it is, the most important test to confirm next, and any discordance or uncertainty.
+what_this_means: 3 to 5 sentences (see rule 10).
 patch_description: one or two plain sentences on the patches you were shown (see rule 5); write nothing if you
 were shown none.
-narrative: 5 to 8 sentences (see rule 10).
 follow_up_plan: 3 to 4 sentences (see rule 12).
-discordance_explanation: only if FACTS says discordant or very_low_confidence is true; otherwise leave it out.
 
 # Machine-read limits (characters per section). The app rejects a section above its limit.
 LIMIT mdt_summary 520
-LIMIT narrative 1300
 LIMIT impression 420
-LIMIT what_was_predicted 520
-LIMIT confidence_reasoning 520
-LIMIT image_vs_clinical 420
-LIMIT clinical_inputs 520
-LIMIT receptor_subtype_agreement 420
-LIMIT patient_risk_features 420
+LIMIT what_this_means 900
 LIMIT patch_description 520
-LIMIT discordance_explanation 420
-LIMIT management_discussion 620
+LIMIT management_discussion 720
 LIMIT follow_up_plan 620
 
 # Machine-read sentence counts (min max). The app rejects a section outside the range.
-SENTENCES narrative 5 8
+SENTENCES what_this_means 3 5
 SENTENCES follow_up_plan 3 4
